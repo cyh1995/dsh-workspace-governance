@@ -76,6 +76,40 @@ export async function workspaceFiles(ctx, workspaceRoot, exec) {
   return { cwd, target, read }
 }
 
+export const CITATION = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', description: '工作区相对路径' },
+    line: { type: 'integer', description: '从 1 开始的原始证据行号' },
+    excerpt: { type: 'string', description: '该行完整原文，可省略首尾空白及终端颜色码' },
+  },
+  required: ['path', 'line', 'excerpt'],
+}
+
+export async function checkCitations(workspace, evidence) {
+  const files = new Map()
+  const citations = []
+  for (const entry of evidence) {
+    const { path, line, excerpt } = entry ?? {}
+    text(excerpt, 'excerpt', 500)
+    if (!Number.isSafeInteger(line) || line < 1 || /[\r\n]/u.test(excerpt)) {
+      throw new Error('证据要求正整数行号和单行原文')
+    }
+    if (!files.has(path)) {
+      const { content, sha256 } = await workspace.read(path)
+      files.set(path, { lines: content.split(/\r?\n/u), sha256 })
+    }
+    const file = files.get(path)
+    const normalized = file.lines[line - 1]?.replace(/\u001b\[[0-9;]*m/gu, '').trim()
+    if (normalized !== excerpt.trim()) {
+      throw new Error(`证据与原文不符：${path}:${line}。重新读取后核对对象和数据口径。`)
+    }
+    citations.push({ path, line, sha256: file.sha256 })
+  }
+  return citations
+}
+
 export function jsonTool({ name, description, properties, required, execute }) {
   return {
     name,

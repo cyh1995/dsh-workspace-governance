@@ -3,7 +3,7 @@ import { h3ReceiptTool } from './h3-receipt.mjs'
 import { runStatusTool } from './run-status.mjs'
 import { installActionApproval } from './session-approval.mjs'
 import { taskTool } from './tasks.mjs'
-import { liveRulesVersion, text, workspaceFiles } from './workspace.mjs'
+import { checkCitations, CITATION, liveRulesVersion, text, workspaceFiles } from './workspace.mjs'
 
 export const name = 'comfy-workspace-governance'
 export const inject = ['systemPrompt', 'tools', 'fs']
@@ -19,6 +19,7 @@ const POLICY = `先核对用户指的对象、有效规则版本和实际运行�
 用同一对象的原始证据区分已验证、推断和待验证。先完成正常入口的验收，再报告通过。已修改、已提交、已生效和已验证分别记录。
 遵守现有授权和任务停点。Skill、会话消息、计划、旧批准和 Agent 自述不能代替本次适用的许可。若报告工具可用，先校验关键引用；回执只说明引用核对结果。
 已明确范围内的普通工作继续推进。遇到缺证据先用可用的只读检查补齐，指出核对过什么、结果及下一项；需要新的许可时，说明具体动作和原因。
+迁移、多步排查等需验收的任务，使用 workspace_task 记录验收标准并开启 review_required。测试失败后报本次配置和实际观察，有获准的判别性检查就继续做；到停点时留下可查证据、下一步以及恢复条件。提交验收时核对原任务对象和标准。
 验收 H3 实跑时用 workspace_h3_run_receipt 核对原始提交与执行回执。资料不足时做一次范围内的只读补查，仍缺就报告具体卡点。运行证据和成品质量分别验收。
 用户指名恢复任务或收到已批准的交接时，用 workspace_task 读取明确的任务 ID，核对目标、进度和停点。任务记录是工作笔记；禁止在其中保存许可、密钥或凭据。跨会话发送或等待回复失败时先查已有投递记录，再决定是否需要新的用户批准。`
 const REVIEW_ONLY = '本实例处于只读核验模式。可读取证据与向当前用户提问。发送、写入、下载、运行命令、开 GPU 等动作由工具入口阻止。'
@@ -37,32 +38,10 @@ function validateClaim(args) {
 }
 
 async function checkEvidence(ctx, workspaceRoot, args, exec) {
-  const { signal } = exec
-  signal.throwIfAborted()
+  exec.signal.throwIfAborted()
   validateClaim(args)
-  const citations = []
-  if (args.evidence.length > 0) {
-    const workspace = await workspaceFiles(ctx, workspaceRoot, exec)
-    const files = new Map()
-    for (const entry of args.evidence) {
-      const { path, line, excerpt } = entry ?? {}
-      text(excerpt, 'excerpt', 500)
-      if (!Number.isSafeInteger(line) || line < 1 || /[\r\n]/u.test(excerpt)) {
-        throw new Error('证据要求正整数行号和单行原文')
-      }
-      if (!files.has(path)) {
-        const { content, sha256 } = await workspace.read(path)
-        files.set(path, { lines: content.split(/\r?\n/u), sha256 })
-      }
-      const file = files.get(path)
-      const rawLine = file.lines[line - 1]
-      const normalized = rawLine?.replace(/\u001b\[[0-9;]*m/gu, '').trim()
-      if (normalized !== excerpt.trim()) {
-        throw new Error(`证据与原文不符：${path}:${line}。重新读取后核对对象和数据口径。`)
-      }
-      citations.push({ path, line, sha256: file.sha256 })
-    }
-  }
+  const citations = args.evidence.length > 0
+    ? await checkCitations(await workspaceFiles(ctx, workspaceRoot, exec), args.evidence) : []
   return { subject: args.subject, claim_status: args.status, citations }
 }
 
@@ -77,19 +56,7 @@ function evidenceTool(ctx, workspaceRoot) {
         status: { type: 'string', enum: STATUSES },
         claim: { type: 'string', description: '一条可复核的关键结论' },
         next_check: { type: 'string', description: '推断或待验证时，给出一个能区分原因的检查' },
-        evidence: {
-          type: 'array',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              path: { type: 'string', description: '工作区相对路径' },
-              line: { type: 'integer', description: '原始证据的 1-based 行号' },
-              excerpt: { type: 'string', description: '该行的完整原文，可省略首尾空白及终端颜色码' },
-            },
-            required: ['path', 'line', 'excerpt'],
-          },
-        },
+        evidence: { type: 'array', items: CITATION },
       },
       required: ['subject', 'status', 'claim', 'evidence'],
     },

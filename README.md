@@ -8,6 +8,7 @@ DeepSeek Harness 的工作区治理插件。适合需要跨会话协作、可核
 - 用 `workspace_verify_evidence` 核对文件行和原文，返回文件哈希。
 - 用 `workspace_h3_run_receipt` 核对 ComfyUI 的提交拒绝、采样缓存和同一轮实际执行。输入是原始 `/prompt`、`/history`、`/ws` 回执及输出路径。
 - 用 `workspace_task` 按 ID 保存和恢复任务进度。更新带版本号，交接方可以接着查证据。
+- 重要任务可为 `workspace_task` 启用验收回执，检查结论范围、引用和继续条件。
 - 用 `workspace_run_status` 按作业 ID 对账 Studio 的 `manifest.jsonl`，返回最近记录、原文行号、文件哈希和归档文件状态。
 - 按需给 `dsh-cross-session` 的投递工具接入一次性审批，查会话和读记录照常。
 - 按确切工具名为其他已有动作接入一次性审批，未配置的工具沿用宿主策略。
@@ -53,6 +54,19 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 
 - `workspace_run_status` 需要 `manifest_path` 与确切 `job_id`，返回最近一行的记录时间、`prompt_id`、相关哈希和归档文件是否存在。`present` 表示文件与记录的大小相符或旧记录未提供大小。要判断当前队列状态，继续按 `prompt_id` 读取实例的队列或历史。
 - H3 回执新增可选 `output_root`。用实际启动参数确认的目录就能要求完整产物路径一致。旧调用只核对文件名与子目录，结果的 `artifact.path_binding` 会注明这种匹配范围。视觉质量按相应工作流的验收要求复核。
+
+## 重要任务的继续条件与验收
+
+0.2.4 在 `prompt` 模式复用 `workspace_task`。重要任务可在 `start` 或旧任务的 `update` 中设置 `review_required: true`，并填写 `acceptance`。原任务对象与验收标准随任务保存。普通进度更新沿用已有用法。
+
+| 情况 | 回执 |
+|---|---|
+| 当前授权内还有一项能区分原因的检查 | 保持 `in_progress`，填写 `next`。可附 `checkpoint`，将 `continuation` 设为 `can_continue` |
+| 当前尝试受阻 | 写 `blocked`，记录实际尝试的 `scope`、`observation`，至少一条原始证据，以及 `next` 中的恢复条件。`continuation` 填 `needs_approval`、`needs_input` 或 `stop_reached` |
+| 等待批准、缺输入或用户叫停 | 写 `waiting`，用 `checkpoint` 说明实际等待原因，`next` 留下继续条件。还没有原始证据时可省略引用 |
+| 按原标准完成了核对 | 写 `ready_for_review`，范围用原任务的 `subject`，`continuation` 填 `criterion_checked`，给出 `criterion_result` 和可核对的原始证据 |
+
+每条引用使用工作区 `path`、`line` 和单行 `excerpt`。工具核对原文后保存路径、行号和哈希。验收人仍要核对这条证据能否支持结论。旧任务的读取、普通工具调用和宿主权限沿用现有方式。
 
 ## 从嵌入版迁移
 

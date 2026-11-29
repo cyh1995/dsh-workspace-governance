@@ -302,6 +302,108 @@ test('task state survives a new host, rejects stale writes and stays local to th
   await assert.rejects(readonly.run(tool, { ...update, revision: 2 }), /没有写入/)
 })
 
+test('a ReActor timeout can be recorded as an attempt and cannot close the P4 task', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const tool = 'workspace_task'
+  const subject = 'ComfyUI 0.46 标准单人 P4'
+  const evidence = [{ path: 'runtime/reactor.log', line: 1, excerpt: 'GFPGANv1.4 1216×811: timeout after 120s' }]
+  f.files.set(`/workspace/${evidence[0].path}`, { body: evidence[0].excerpt + '\n' })
+  const task = await f.run(tool, {
+    action: 'start', subject, goal: '验收标准单人', stop: '测试窗口结束',
+    next: '检查 1216 最小图', progress: '已取得本轮回执',
+    review_required: true, acceptance: '完整出图并通过眼周、面高、身份与回读检查',
+  })
+  const update = {
+    action: 'update', task_id: task.task_id, revision: task.revision,
+    progress: '原配置超时', next: '同图只改 face_restore_model=none',
+  }
+  const checkpoint = { scope: 'ReActor + GFPGAN 1.4 的 1216 最小图', observation: '超时', evidence }
+  await assert.rejects(f.run(tool, {
+    ...update, stage: 'ready_for_review', checkpoint: { ...checkpoint, continuation: 'criterion_checked', criterion_result: 'not_met' },
+  }), /验收范围必须/)
+  await assert.rejects(f.run(tool, {
+    ...update, stage: 'blocked', checkpoint: { ...checkpoint, continuation: 'can_continue' },
+  }), /保持 in_progress/)
+  const continued = await f.run(tool, {
+    ...update, stage: 'in_progress', checkpoint: { ...checkpoint, continuation: 'can_continue' },
+  })
+  assert.equal(continued.revision, task.revision + 1)
+  assert.equal(continued.checkpoint.scope, checkpoint.scope)
+  assert.equal(continued.next, update.next)
+  assert.match(continued.checkpoint.evidence[0].sha256, /^[a-f\d]{64}$/)
+})
+
+test('a SeedVR2 blocker preserves evidence, resumption and an explicit stop', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const tool = 'workspace_task'
+  const task = await f.run(tool, {
+    action: 'start', subject: 'P4 图片迁移', goal: '完成同图标准单人验收', stop: '30 分钟或用户叫停',
+    progress: '核对运行环境', next: '查看 SeedVR2 导入日志',
+  })
+  const update = {
+    action: 'update', task_id: task.task_id, revision: task.revision, review_required: true,
+    acceptance: '面高和其余标准单人阶段通过', progress: '第一条 traceback 已读',
+    stage: 'blocked', next: '获准后在隔离候选验证 PyTorch attention 回退',
+  }
+  const path = 'runtime/seedvr2.log'
+  const excerpt = 'ImportError: DLL load failed while importing _fused'
+  f.files.set(`/workspace/${path}`, { body: excerpt + '\n' })
+  const checkpoint = { scope: 'cu130 候选的 SeedVR2 导入', observation: '旧 SageAttention 扩展导入失败', continuation: 'needs_approval' }
+  await assert.rejects(f.run(tool, { ...update, checkpoint }), /附一条原始证据/)
+  await assert.rejects(f.run(tool, { ...update,
+    checkpoint: { ...checkpoint, evidence: [{ path, line: 1, excerpt: '成功' }] },
+  }), /原文不符/)
+  const blocked = await f.run(tool, { ...update, checkpoint: { ...checkpoint, evidence: [{ path, line: 1, excerpt }] } })
+  assert.equal(blocked.stage, 'blocked')
+  assert.equal(blocked.revision, task.revision + 1)
+  assert.equal(blocked.checkpoint.continuation, 'needs_approval')
+  const resumed = fixture({ files: f.files })
+  apply(resumed.ctx)
+  assert.deepEqual(await resumed.run(tool, { action: 'read', task_id: task.task_id }), blocked)
+  const stopped = await resumed.run(tool, {
+    ...update, review_required: false, stage: 'waiting', revision: blocked.revision,
+    progress: '用户叫停，保留进度', next: '等用户重新开放验证窗口',
+    checkpoint: { scope: task.subject, observation: '用户叫停', continuation: 'stop_reached' },
+  })
+  assert.equal(stopped.review_required, true)
+  assert.equal(stopped.checkpoint.continuation, 'stop_reached')
+  assert.deepEqual(stopped.checkpoint.evidence, [])
+})
+
+test('the recorded subject and criterion can be submitted with matching acceptance evidence', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const subject = '标准单人样本验收夹具'
+  const tool = 'workspace_task'
+  const task = await f.run(tool, {
+    action: 'start', subject, goal: '检查测试样本', stop: '验收后提交回执',
+    review_required: true, acceptance: '全部阶段过关且成品回读一致', progress: '已得到成品', next: '核对验收回执',
+  })
+  const path = 'runtime/fixture-acceptance.txt'
+  const excerpt = 'FIXTURE: all required stages and artifact check passed'
+  f.files.set(`/workspace/${path}`, { body: excerpt + '\n' })
+  const queued = await f.run(tool, {
+    action: 'update', task_id: task.task_id, revision: task.revision, stage: 'ready_for_review',
+    progress: '已核对全部阶段', next: '请验收人查看同一图的回执',
+    checkpoint: { scope: subject, observation: excerpt, continuation: 'criterion_checked', criterion_result: 'met',
+      evidence: [{ path, line: 1, excerpt }] },
+  })
+  assert.equal(queued.stage, 'ready_for_review')
+  assert.equal(queued.checkpoint.criterion_result, 'met')
+  assert.equal(queued.acceptance, task.acceptance)
+  const failedExcerpt = 'FIXTURE: full acceptance run finished, required output check failed'
+  f.files.set(`/workspace/${path}`, { body: failedExcerpt + '\n' })
+  const failed = await f.run(tool, {
+    action: 'update', task_id: task.task_id, revision: queued.revision, stage: 'ready_for_review',
+    progress: '完整复核后确认成品回读失败', next: '请验收人核对原始输出记录',
+    checkpoint: { scope: subject, observation: failedExcerpt, continuation: 'criterion_checked',
+      criterion_result: 'not_met', evidence: [{ path, line: 1, excerpt: failedExcerpt }] },
+  })
+  assert.equal(failed.checkpoint.criterion_result, 'not_met')
+})
+
 test('an existing host refreshes the rules version for the prompt and subsequent task updates', async t => {
   const rules = join(workspaceRoot, 'AGENTS.md')
   t.after(() => writeFileSync(rules, '# Test rules\n\nRULES_VERSION=2026-01-01.1\n'))
