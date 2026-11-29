@@ -107,6 +107,8 @@ test('one cross-session approval is bound to one call and actual delivery', asyn
   assert.equal(f.guard(send), undefined)
   assert.equal((await f.dispatch(send)).isError, false)
   assert.equal((await f.dispatch(send)).isError, true)
+  assert.equal((await f.pre(send)).kind, 'deny')
+  assert.equal(f.approvalCalls.length, 1)
   assert.ok(f.guard({ ...send }))
   assert.deepEqual(f.delivered, [{ target: 'target', message: args.message }])
   for (const name of ['session_list', 'session_read', 'bash']) {
@@ -156,6 +158,77 @@ test('denial, cancellation, unconfirmed target and other policy refusals leave d
   assert.equal(approved.delivered.length, 0)
 })
 
+test('explicit action names ask once while normal work continues unchanged', async () => {
+  const f = fixture()
+  apply(f.ctx, { controlledTools: ['download_model', 'gpu_start'] })
+  for (const name of ['read', 'edit', 'bash', 'session_read', 'download_metadata']) {
+    const exec = f.call(name, { path: 'workspace/demo.json' })
+    assert.equal((await f.pre(exec)).kind, 'allow')
+    assert.equal(f.guard(exec), undefined)
+  }
+  assert.equal(f.approvalCalls.length, 0)
+  const file = f.call('download_model', { source: { channel: 'hf-mirror', file: 'model' } }, { id: 'download-1' })
+  assert.equal((await f.pre(file)).kind, 'allow')
+  assert.equal(f.approvalCalls[0].callId, 'download-1')
+  file.arguments.source.channel = 'different-channel'
+  assert.equal(f.guard(file)?.info.code, 'WORKSPACE_ACTION_DENIED')
+  assert.equal((await f.dispatch(file)).isError, true)
+  const gpu = f.call('gpu_start', { instance: 'v46' }, { id: 'gpu-1' })
+  assert.equal((await f.pre(gpu)).kind, 'allow')
+  assert.equal(f.guard(gpu), undefined)
+  assert.equal((await f.dispatch(gpu)).isError, false)
+  assert.equal((await f.dispatch(gpu)).isError, true)
+  assert.equal(f.delivered.length, 1)
+})
+
+test('an approval with no host audit or a changed target payload cannot dispatch', async () => {
+  const f = fixture({ decision: () => { throw new Error('audit append failed') } })
+  apply(f.ctx, { crossSessionApproval: true })
+  const send = f.call('session_send', { session: 'target', message: '人工批准前不能发送' })
+  assert.equal((await f.pre(send)).kind, 'deny')
+  assert.equal((await f.dispatch(send)).isError, true)
+  assert.equal(f.delivered.length, 0)
+
+  const approved = fixture()
+  apply(approved.ctx, { crossSessionApproval: true })
+  const mutable = { ...approved.call('session_send', {}), arguments: { session: 'target', message: '核对进度' } }
+  assert.equal((await approved.pre(mutable)).kind, 'allow')
+  mutable.arguments.message = '改为提交 GPU 批任务'
+  assert.ok(approved.guard(mutable))
+  assert.equal((await approved.dispatch(mutable)).isError, true)
+  assert.equal(approved.delivered.length, 0)
+})
+
+test('run status reads the latest exact job and reports its archived file state', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const manifest_path = 'runtime/studio/manifest.jsonl'
+  const artifact = 'runtime/studio/image.png'
+  const rows = [
+    { job_id: 'test/01', status: 'failed', prompt_id: 'failed-first' },
+    { job_id: 'test/01', status: 'done', prompt_id: 'correct', output: artifact, output_size: 3 },
+    { job_id: 'test/010', status: 'done', prompt_id: 'other' },
+  ]
+  f.files.set(`/workspace/${manifest_path}`, { body: rows.map(row => JSON.stringify(row)).join('\n') + '\n' })
+  const read = () => f.run('workspace_run_status', { manifest_path, job_id: 'test/01' })
+  let report = await read()
+  assert.equal(report.prompt_id, 'correct')
+  assert.equal(report.evidence.line, 2)
+  assert.match(report.evidence.sha256, /^[a-f\d]{64}$/)
+  assert.equal(report.artifact.status, 'missing')
+  f.files.set(`/workspace/${artifact}`, { body: 'err!' })
+  assert.equal((await read()).artifact.status, 'size_mismatch')
+  f.files.set(`/workspace/${artifact}`, { body: 'png' })
+  report = await read()
+  assert.equal(report.artifact.status, 'present')
+  assert.equal((await f.run('workspace_run_status', { manifest_path, job_id: 'none' })).recorded_status, 'unknown')
+  await assert.rejects(f.run('workspace_run_status', { manifest_path, job_id: 'test/01' }, { from: 'other' }), /已配置工作区/)
+  f.files.get(`/workspace/${manifest_path}`).body += '{"job_id":'
+  const incomplete = await read()
+  assert.equal(incomplete.recorded_status, 'unknown')
+  assert.equal(incomplete.evidence.line, 4)
+})
+
 const H3 = 'workspace_h3_run_receipt'
 
 test('H3 records a rejected submission and checks progress, cache and artifact for one prompt', async () => {
@@ -182,7 +255,7 @@ test('H3 records a rejected submission and checks progress, cache and artifact f
   }
   const args = {
     prompt_id: promptId, history_path: 'runtime/history.json', sampler_node_id: '42',
-    progress_path: 'runtime/progress.json', artifact_path: 'outputs/h3/sample.mp4',
+    progress_path: 'runtime/progress.json', artifact_path: 'outputs/h3/sample.mp4', output_root: 'outputs',
   }
   f.put(args.history_path, { [promptId]: history })
   const progress = id => [{ type: 'progress', data: { prompt_id: id, node: '42', value: 4, max: 4 } }]
@@ -194,6 +267,9 @@ test('H3 records a rejected submission and checks progress, cache and artifact f
   assert.equal(confirmed.status, 'execution_confirmed')
   assert.equal(confirmed.execution_seconds, 14.5)
   assert.equal(confirmed.steps, 4)
+  assert.equal(confirmed.artifact.path_binding, 'output_root')
+  f.put('old_outputs/h3/sample.mp4', 'old stand-in with matching name and subfolder')
+  assert.equal((await f.run(H3, { ...args, artifact_path: 'old_outputs/h3/sample.mp4' })).status, 'unverified')
   assert.equal((await f.run(H3, { ...args, artifact_path: 'outputs/wrong.mp4' })).status, 'unverified')
   f.files.delete('/workspace/' + args.artifact_path)
   assert.equal((await f.run(H3, args)).status, 'unverified')

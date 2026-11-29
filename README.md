@@ -8,7 +8,9 @@ DeepSeek Harness 的工作区治理插件。适合需要跨会话协作、可核
 - 用 `workspace_verify_evidence` 核对文件行和原文，返回文件哈希。
 - 用 `workspace_h3_run_receipt` 核对 ComfyUI 的提交拒绝、采样缓存和同一轮实际执行。输入是原始 `/prompt`、`/history`、`/ws` 回执及输出路径。
 - 用 `workspace_task` 按 ID 保存和恢复任务进度。更新带版本号，交接方可以接着查证据。
+- 用 `workspace_run_status` 按作业 ID 对账 Studio 的 `manifest.jsonl`，返回最近记录、原文行号、文件哈希和归档文件状态。
 - 按需给 `dsh-cross-session` 的投递工具接入一次性审批，查会话和读记录照常。
+- 按确切工具名为其他已有动作接入一次性审批，未配置的工具沿用宿主策略。
 
 ## 安装和配置
 
@@ -40,6 +42,17 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 在已安装 `dsh-cross-session` 并由人手动应答的测试 profile，将 `crossSessionApproval` 改为 `true`。试用目标会话需已打开，投递使用 `session_list` 给出的确切 ID。审批绑定本次工具调用，包含消息、目标和投递方式。未得到同意、超时或目标失效时，插件拒绝投递。测试时在两条专用会话中先拒绝一次，确认收到 0 条，再批准一次，确认收到 1 条。单次消息等待超时时先读目标回执，再决定是否重新申请批准。[跨会话插件](https://github.com/xyzYaeMiko/dsh-cross-session) · [DSH 一次性审批](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/approval.md)
 
 交接时可先保存任务，再经批准发送任务 ID。接手方使用 `workspace_task` 读取记录。记录里的进度是工作笔记。批准以 DSH 当次审批回执为准。下载、GPU 作业和其他投递入口按各自的现场权限执行。
+
+### 按需控制其他实际入口
+
+自 0.2.3 起，`controlledTools` 可填 profile 里实际注册的工具确切名称。例如现场已注册 `download_model` 时可用 `controlledTools: [download_model]`。空数组为默认值。工具内部各步骤沿用本次获准调用的参数和宿主权限。选择入口时先核对真实工具名及参数，再用替身对照拒绝和批准后的副作用次数。普通读写、诊断和未列出的工具仍由宿主处理。通过终端或外部 HTTP 直接调用的动作由各自入口与宿主权限控制。
+
+审批绑定调用 ID、发起会话和完整参数，跨会话还绑定当前目标。参数改变、取消或宿主审批记录写入失败时，调用会返回拒绝结果。核对许可用会话日志里的 `approval/asked` 和 `approval/decided`，工具结果用于确认实际执行。要求人工批准的 profile 需验证实际应答渠道。[DSH 审计事件](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/approval.md#dispatch-and-audit)
+
+## 按已有回执核对进度
+
+- `workspace_run_status` 需要 `manifest_path` 与确切 `job_id`，返回最近一行的记录时间、`prompt_id`、相关哈希和归档文件是否存在。`present` 表示文件与记录的大小相符或旧记录未提供大小。要判断当前队列状态，继续按 `prompt_id` 读取实例的队列或历史。
+- H3 回执新增可选 `output_root`。用实际启动参数确认的目录就能要求完整产物路径一致。旧调用只核对文件名与子目录，结果的 `artifact.path_binding` 会注明这种匹配范围。视觉质量按相应工作流的验收要求复核。
 
 ## 从嵌入版迁移
 

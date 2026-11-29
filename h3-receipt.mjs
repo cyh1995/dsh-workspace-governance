@@ -16,6 +16,7 @@ export function h3ReceiptTool(ctx, workspaceRoot) {
       progress_path: { type: 'string', description: '保存的 /ws JSON 文本事件数组' },
       sampler_node_id: { type: 'string', description: '提交图中负责采样的节点 ID' },
       artifact_path: { type: 'string', description: '历史输出中对应的本地视频文件' },
+      output_root: { type: 'string', description: '从该实例实际启动参数核对的输出目录，相对本仓库' },
     },
     required: [],
     async execute(args, exec) {
@@ -88,10 +89,13 @@ export function h3ReceiptTool(ctx, workspaceRoot) {
       if (!finishedSample) return waiting('缺少同一 prompt、同一采样节点的完成进度。', promptId)
       if (!args.artifact_path) return waiting('缺少历史回执里对应的本地视频文件。', promptId)
       const path = args.artifact_path.replaceAll('\\', '/')
+      const outputRoot = args.output_root?.replaceAll('\\', '/').replace(/\/+$/u, '')
+      if (args.output_root !== undefined && !outputRoot) return waiting('缺少有效的实例输出目录。', promptId)
       const hasOutput = Object.values(item.outputs ?? {}).some(node => ['videos', 'gifs', 'images'].some(key =>
         Array.isArray(node?.[key]) && node[key].some(file => {
           if (file?.type !== 'output' || typeof file.filename !== 'string' || !VIDEO_FILE.test(file.filename)) return false
           const relative = [file.subfolder, file.filename].filter(Boolean).join('/').replaceAll('\\', '/')
+          if (outputRoot) return path === `${outputRoot}/${relative}`
           return path === relative || path.endsWith('/' + relative)
         }),
       ))
@@ -101,7 +105,8 @@ export function h3ReceiptTool(ctx, workspaceRoot) {
       return {
         status: 'execution_confirmed', prompt_id: promptId, sampler_node_id: sampler,
         steps: finishedSample.data.max, execution_seconds: (finished - started) / 1000,
-        artifact: { path: args.artifact_path, size: stat.size }, evidence,
+        artifact: { path: args.artifact_path, size: stat.size,
+          path_binding: outputRoot ? 'output_root' : 'filename_and_subfolder' }, evidence,
       }
     },
   })
