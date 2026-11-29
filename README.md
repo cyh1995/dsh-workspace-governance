@@ -41,7 +41,7 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 
 ## 从嵌入版迁移
 
-先在测试 profile 加载独立版，填好 `workspaceRoot` 并核验三种工具。切换日常 profile 时，用插件管理器把同 ID 的旧链接替换为独立仓库的 `link:` 路径。在同一个 profile 只加载一份实例。需要回滚时，换回此前的本地链接。
+先在测试 profile 加载独立版，填好 `workspaceRoot` 并核验三种工具。切换日常 profile 时，用插件管理器把同 ID 的旧链接替换为独立仓库的 `link:` 路径，同时清理指向嵌入版的 overlay。在同一个 profile 只加载一份实例。确认切换成功后，再同步移除嵌入版的业务仓库提交。需要回滚时，可临时将旧插件检出到独立目录，再按原配置切换链接。
 
 ## 测试
 
