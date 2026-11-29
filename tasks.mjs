@@ -5,7 +5,7 @@ const TASK_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u
 const STAGES = ['in_progress', 'waiting', 'blocked', 'handoff', 'ready_for_review']
 const RECORD_LIMIT = 16 * 1024
 
-export function taskTool(ctx, workspaceRoot, rulesVersion) {
+export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
   return jsonTool({
     name: 'workspace_task',
     description: '在本工作区按任务 ID 保存和恢复任务进度。用已读取版本更新，供本工作区内跨会话交接。',
@@ -64,7 +64,7 @@ export function taskTool(ctx, workspaceRoot, rulesVersion) {
       const record = {
         task_id: id, revision: prior.revision + 1, subject: prior.subject, goal: prior.goal, stop: prior.stop,
         stage, progress: args.progress, next: args.next, updated_by: session.id,
-        updated_at: new Date().toISOString(), rules_version: rulesVersion,
+        updated_at: new Date().toISOString(), rules_version: currentRulesVersion(),
       }
       signal.throwIfAborted()
       await fs.writeText(target, JSON.stringify(record, null, 2) + '\n', intent, signal, policy)

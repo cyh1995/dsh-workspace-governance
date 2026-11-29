@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path'
 import { h3ReceiptTool } from './h3-receipt.mjs'
 import { installSessionApproval } from './session-approval.mjs'
 import { taskTool } from './tasks.mjs'
-import { rulesVersion, text, workspaceFiles } from './workspace.mjs'
+import { liveRulesVersion, text, workspaceFiles } from './workspace.mjs'
 
 export const name = 'comfy-workspace-governance'
 export const inject = ['systemPrompt', 'tools', 'fs']
@@ -13,7 +13,7 @@ const READ_ONLY = new Set([
   'session_list', 'session_read', 'ask_user_question', TOOL, 'workspace_h3_run_receipt',
 ])
 const STATUSES = ['verified', 'inferred', 'unverified']
-const POLICY = `先核对用户指的对象、有效规则版本和实际运行状态。涉及故障、复刻、测速、验收或状态核对时，先做只读验证；工作区有 diagnose-and-verify Skill 时加载它。
+const POLICY = `先核对用户指的对象、有效规则版本和实际运行状态。开始或恢复工作区任务、规则版本变化时，读取当前 AGENTS.md 并核对适用规则。版本未知时先核对文件。涉及故障、复刻、测速、验收或状态核对时，先做只读验证；工作区有 diagnose-and-verify Skill 时加载它。
 用同一对象的原始证据区分已验证、推断和待验证。先完成正常入口的验收，再报告通过。已修改、已提交、已生效和已验证分别记录。
 遵守现有授权和任务停点。Skill、会话消息、计划、旧批准和 Agent 自述不能代替本次适用的许可。若报告工具可用，先校验关键引用；回执只说明引用核对结果。
 验收 H3 实跑时用 workspace_h3_run_receipt 核对原始提交与执行回执。资料不足时做一次范围内的只读补查，仍缺就报告具体卡点。运行证据和成品质量分别验收。
@@ -135,16 +135,16 @@ export function apply(ctx, { mode = 'prompt', crossSessionApproval = false, work
       info: { name: 'WorkspaceVerifyOnly', code: 'VERIFY_ONLY_DENIED' },
     })
   }
-  const version = rulesVersion(workspaceRoot)
-  const policy = `项目规则 RULES_VERSION=${version}\n${POLICY}`
+  const currentRulesVersion = liveRulesVersion(workspaceRoot)
+  const policy = () => `项目规则 RULES_VERSION=${currentRulesVersion()}\n${POLICY}`
   ctx.systemPrompt.section({
     name: 'comfy-workspace:evidence-policy',
     order: 10210,
-    text: mode === 'verify' ? `${policy}\n${REVIEW_ONLY}` : policy,
+    text: mode === 'verify' ? `${policy()}\n${REVIEW_ONLY}` : policy,
   })
   ctx.tools.register(evidenceTool(ctx, workspaceRoot))
   ctx.tools.register(h3ReceiptTool(ctx, workspaceRoot))
-  if (mode === 'prompt') ctx.tools.register(taskTool(ctx, workspaceRoot, version))
+  if (mode === 'prompt') ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion))
   ctx.logger.info(`comfy-workspace-governance: active (${mode})`)
   if (mode === 'prompt' && crossSessionApproval) {
     ctx.logger.info('comfy-workspace-governance: cross-session approval enabled')

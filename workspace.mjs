@@ -3,23 +3,35 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 
 const MAX_BYTES = 2 * 1024 * 1024
+const RULE_VERSION_REFRESH_MS = 2_000
 
-export function rulesVersion(workspaceRoot) {
-  if (!workspaceRoot) return 'unconfigured'
+function rulesVersion(workspaceRoot) {
   const buffer = Buffer.alloc(4096)
-  let fd
-  try {
-    fd = openSync(join(workspaceRoot, 'AGENTS.md'), 'r')
-  } catch (error) {
-    if (error.code === 'ENOENT') return 'unknown'
-    throw error
-  }
+  const fd = openSync(join(workspaceRoot, 'AGENTS.md'), 'r')
   try {
     const size = readSync(fd, buffer)
     const header = buffer.toString('utf8', 0, size)
     return header.match(/\bRULES_VERSION\s*=\s*([\w.-]+)/u)?.[1] ?? 'unknown'
   } finally {
     closeSync(fd)
+  }
+}
+
+export function liveRulesVersion(workspaceRoot) {
+  if (!workspaceRoot) return () => 'unconfigured'
+  let version = 'unknown'
+  let nextRead = 0
+  return () => {
+    const now = performance.now()
+    if (now >= nextRead) {
+      nextRead = now + RULE_VERSION_REFRESH_MS
+      try {
+        version = rulesVersion(workspaceRoot)
+      } catch {
+        version = 'unknown'
+      }
+    }
+    return version
   }
 }
 

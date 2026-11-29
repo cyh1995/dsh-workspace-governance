@@ -4,7 +4,7 @@ DeepSeek Harness 的工作区治理插件。适合需要跨会话协作、可核
 
 ## 功能
 
-- 在 `prompt` 模式加载简短的核验规则与工作区 `AGENTS.md` 的规则版本。
+- 在 `prompt` 模式加载简短的核验规则，按需刷新工作区 `AGENTS.md` 的规则版本。
 - 用 `workspace_verify_evidence` 核对文件行和原文，返回文件哈希。
 - 用 `workspace_h3_run_receipt` 核对 ComfyUI 的提交拒绝、采样缓存和同一轮实际执行。输入是原始 `/prompt`、`/history`、`/ws` 回执及输出路径。
 - 用 `workspace_task` 按 ID 保存和恢复任务进度。更新带版本号，交接方可以接着查证据。
@@ -32,6 +32,8 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 插件 ID 沿用 `comfy-workspace-governance`，方便已有配置迁移。插件和业务工作区可放在不同的目录。引用、H3 回执和任务文件只在 `workspaceRoot` 下访问，且调用会话需位于该工作区。Windows 和 macOS 分别填写宿主可访问的路径格式。任务记录位于业务工作区的 `runtime/dsh-governance/tasks/`。如需留在本地，把该路径加到业务仓库的忽略规则。[DSH 本地包安装与配置顺序](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
 实际加载后，在日志确认 `comfy-workspace-governance: active (prompt)`，再在工作区内新开会话，调用一次引用核验。若业务工作区提供 `diagnose-and-verify` Skill，Agent 也可以用它执行该项目的排查步骤。
+
+自 0.2.2 起，宿主每次组装 `prompt` 时使用当前规则版本，文件读取按需且最多每两秒一次。版本变化后，提示词指导 Agent 核对当前 `AGENTS.md`，新建或更新任务也使用同一版本。已有任务回执保留写入时的版本。测试 profile 可在同一会话修改规则版本后核对下一次组装的系统提示与任务记录。[DSH 系统提示词组装](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/system-prompt.md#prompt-sections)
 
 ## 开启跨会话审批
 

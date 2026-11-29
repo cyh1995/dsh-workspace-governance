@@ -85,7 +85,7 @@ test('default and explicit prompt mode register the evidence tool without any gu
     assert.equal(h.guards.length, 0)
     assert.equal(h.sections.length, 1)
     assert.ok(h.tools.has('workspace_verify_evidence'))
-    assert.ok(!h.sections[0].text.includes('只读核验模式'))
+    assert.ok(!h.sections[0].text().includes('只读核验模式'))
   }
   assert.throws(() => apply(host().ctx, { mode: 'typo' }), /mode/)
 })
@@ -141,7 +141,7 @@ test('bad paths, symlinks out, missing mapping and cancellation do not produce r
 test('an unconfigured installation starts in prompt mode and requires explicit workspace configuration for file tools', async () => {
   const h = host()
   applyPlugin(h.ctx)
-  assert.match(h.sections[0].text, /RULES_VERSION=unconfigured/)
+  assert.match(h.sections[0].text(), /RULES_VERSION=unconfigured/)
   const exec = execution(new AbortController().signal)
   await assert.rejects(h.tools.get('workspace_verify_evidence').execute(fact(), exec), /workspaceRoot/)
   await assert.rejects(h.tools.get('workspace_h3_run_receipt').execute({}, exec), /workspaceRoot/)

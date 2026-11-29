@@ -205,7 +205,7 @@ test('H3 records a rejected submission and checks progress, cache and artifact f
 test('task state survives a new host, rejects stale writes and stays local to the workspace', async () => {
   const first = fixture()
   apply(first.ctx)
-  assert.match(first.sections[0].text, /RULES_VERSION=2026-01-01\.1/)
+  assert.match(first.sections[0].text(), /RULES_VERSION=2026-01-01\.1/)
   const tool = 'workspace_task'
   const task = await first.run(tool, {
     action: 'start', subject: 'H3 B group', goal: '检查节点注册', stop: '只读核验',
@@ -224,4 +224,33 @@ test('task state survives a new host, rejects stale writes and stays local to th
   const readonly = fixture({ files: first.files, mode: 'read-only' })
   apply(readonly.ctx)
   await assert.rejects(readonly.run(tool, { ...update, revision: 2 }), /没有写入/)
+})
+
+test('an existing host refreshes the rules version for the prompt and subsequent task updates', async t => {
+  const rules = join(workspaceRoot, 'AGENTS.md')
+  t.after(() => writeFileSync(rules, '# Test rules\n\nRULES_VERSION=2026-01-01.1\n'))
+  let time = 0
+  t.mock.method(performance, 'now', () => time)
+  const f = fixture()
+  apply(f.ctx)
+  const section = f.sections[0]
+  assert.match(section.text(), /RULES_VERSION=2026-01-01\.1/)
+
+  const task = await f.run('workspace_task', {
+    action: 'start', subject: 'Existing task', goal: '检查回执', stop: '只读核验',
+    progress: '待查看结果', next: '打开回执',
+  })
+  writeFileSync(rules, '# Test rules\n\nRULES_VERSION=2026-01-01.2\n')
+  assert.match(section.text(), /RULES_VERSION=2026-01-01\.1/)
+  time += 2_001
+  assert.match(section.text(), /RULES_VERSION=2026-01-01\.2/)
+  assert.equal((await f.run('workspace_task', { action: 'read', task_id: task.task_id })).rules_version, '2026-01-01.1')
+  const updated = await f.run('workspace_task', {
+    action: 'update', task_id: task.task_id, revision: task.revision, progress: '已查看', next: '核对产物',
+  })
+  assert.equal(updated.rules_version, '2026-01-01.2')
+
+  rmSync(rules)
+  time += 2_001
+  assert.match(section.text(), /RULES_VERSION=unknown/)
 })
