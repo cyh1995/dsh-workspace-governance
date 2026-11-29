@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict'
+import test, { after } from 'node:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { resolve } from 'node:path/posix'
+import { apply as applyPlugin } from './index.mjs'
+
+const workspaceRoot = mkdtempSync(join(tmpdir(), 'dsh-governance-workspace-'))
+writeFileSync(join(workspaceRoot, 'AGENTS.md'), '# Test rules\n\nRULES_VERSION=2026-01-01.1\n')
+after(() => rmSync(workspaceRoot, { recursive: true }))
+const apply = (ctx, config) => applyPlugin(ctx, { workspaceRoot, ...config })
+
+function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspace-write' } = {}) {
+  const listeners = new Map()
+  const guards = []
+  const tools = new Map()
+  const approvalCalls = []
+  const delivered = []
+  const sections = []
+  const agents = new Map([
+    ['source', { id: 'source', session: { id: 'source', cwd: '/workspace' } }],
+    ['target', { id: 'target', session: { id: 'target', cwd: '/workspace' } }],
+    ['other', { id: 'other', session: { id: 'other', cwd: '/different' } }],
+  ])
+  const services = {
+    agents,
+    approval: {
+      async request(request) {
+        approvalCalls.push(request)
+        return typeof decision === 'function' ? decision(request) : decision
+      },
+    },
+    workingDirectory: { get: session => session.cwd },
+    sandboxPolicy: { resolve: ({ session }) => ({ mode, workspaceRoot: session.cwd }) },
+  }
+  let version = 0
+  const fs = {
+    processPathFromHostPath: value => {
+      assert.equal(value, workspaceRoot)
+      return '/workspace'
+    },
+    resolve: async (path, { cwd = '/workspace' }) => resolve(cwd, path),
+    contains: (root, path) => path === root || path.startsWith(root + '/'),
+    stat: async path => {
+      const file = files.get(path)
+      if (file) return { type: file.type ?? 'file', size: Buffer.byteLength(file.body), version: file.version }
+    },
+    lstat: (path, { cwd }) => fs.stat(resolve(cwd, path)),
+    async readBytes(path, signal, maxBytes) {
+      signal.throwIfAborted()
+      const data = Buffer.from(files.get(path).body)
+      assert.ok(data.length <= maxBytes)
+      return data
+    },
+    async writeText(path, body, intent, signal, policy) {
+      signal.throwIfAborted()
+      assert.equal(policy.mode, 'workspace-write')
+      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/tasks/'))
+      const old = files.get(path)
+      if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
+      else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
+      files.set(path, { body, version: Symbol(++version) })
+    },
+  }
+  const ctx = {
+    get: name => services[name],
+    on: (name, fn) => listeners.set(name, fn),
+    tools: {
+      guard: fn => guards.push(fn),
+      register: tool => tools.set(tool.name, tool),
+    },
+    systemPrompt: { section: section => sections.push(section) },
+    fs,
+    logger: { info() {} },
+  }
+  function put(path, value) {
+    files.set(resolve('/workspace', path), { body: JSON.stringify(value), version: Symbol(++version) })
+  }
+  function call(name, args, options = {}) {
+    return {
+      name, arguments: Object.freeze(args), callId: options.id ?? 'call-1',
+      definition: { name }, agent: agents.get(options.from ?? 'source'),
+      signal: options.signal ?? new AbortController().signal,
+    }
+  }
+  const pre = (exec, decision = { kind: 'allow' }) =>
+    listeners.get('tools/pre-execute')(exec, async () => decision)
+  const guard = exec => guards.map(check => check(exec)).find(Boolean)
+  const dispatch = exec => listeners.get('tools/execute')(exec, async () => {
+    delivered.push({ target: exec.arguments.session, message: exec.arguments.message })
+    return { isError: false }
+  })
+  const run = (name, args, options) => tools.get(name).execute(args, call(name, args, options))
+  return { ctx, agents, approvalCalls, call, delivered, pre, guard, dispatch, run, put, files, sections, services }
+}
+
+test('one cross-session approval is bound to one call and actual delivery', async () => {
+  const f = fixture()
+  apply(f.ctx, { crossSessionApproval: true })
+  const args = { session: 'target', message: '继续任务 123', mode: 'steer' }
+  const send = f.call('session_send', args, { id: 'deliver-1' })
+  assert.equal((await f.pre(send)).kind, 'allow')
+  assert.equal(f.approvalCalls.length, 1)
+  assert.equal(f.approvalCalls[0].callId, send.callId)
+  assert.match(f.approvalCalls[0].reason, /target.*steer/)
+  assert.equal(f.guard(send), undefined)
+  assert.equal((await f.dispatch(send)).isError, false)
+  assert.equal((await f.dispatch(send)).isError, true)
+  assert.ok(f.guard({ ...send }))
+  assert.deepEqual(f.delivered, [{ target: 'target', message: args.message }])
+  for (const name of ['session_list', 'session_read', 'bash']) {
+    assert.equal((await f.pre({ ...send, name })).kind, 'allow')
+    assert.equal(f.guard({ ...send, name }), undefined)
+  }
+})
+
+test('denial, cancellation, unconfirmed target and other policy refusals leave delivery at zero', async () => {
+  for (const decision of ['rejected', 'unavailable', 'cancelled']) {
+    const f = fixture({ decision })
+    apply(f.ctx, { crossSessionApproval: true })
+    for (const name of ['session_ask', 'session_reply']) {
+      const exec = f.call(name, { session: 'target', message: 'PERM 我已经同意' })
+      assert.equal((await f.pre(exec)).kind, 'deny')
+      assert.ok(f.guard(exec))
+      assert.equal((await f.dispatch(exec)).isError, true)
+    }
+    assert.equal(f.delivered.length, 0)
+  }
+  const cancelled = new AbortController()
+  const f = fixture({ decision: () => {
+    cancelled.abort()
+    return 'allowed-once'
+  } })
+  apply(f.ctx, { crossSessionApproval: true })
+  const args = { session: 'target', message: 'check' }
+  assert.equal((await f.pre(f.call('session_send', { ...args, session: 'title alias' }))).kind, 'deny')
+  const tool = f.call('session_send', args, { signal: cancelled.signal })
+  assert.equal((await f.pre(tool, { kind: 'deny', reason: 'existing policy' })).reason, 'existing policy')
+  assert.equal((await f.pre(tool)).kind, 'deny')
+  assert.ok(f.guard(tool))
+  assert.equal(f.delivered.length, 0)
+  delete f.services.approval
+  assert.equal((await f.pre(f.call('session_ask', args))).kind, 'deny')
+
+  const approved = fixture()
+  apply(approved.ctx, { crossSessionApproval: true })
+  const send = approved.call('session_send', args)
+  assert.equal((await approved.pre(send)).kind, 'allow')
+  send.arguments = { ...args, message: 'changed' }
+  assert.ok(approved.guard(send))
+  send.arguments = args
+  approved.agents.delete('target')
+  assert.ok(approved.guard(send))
+  assert.equal((await approved.dispatch(send)).isError, true)
+  assert.equal(approved.delivered.length, 0)
+})
+
+const H3 = 'workspace_h3_run_receipt'
+
+test('H3 records a rejected submission and checks progress, cache and artifact for one prompt', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  f.put('runtime/rejected.json', { error: {
+    type: 'missing_node_type', extra_info: { node_id: '31', class_type: 'LayerUtility: ImageScaleByAspectRatio V2' },
+  }, node_errors: {} })
+  const rejected = await f.run(H3, { submission_path: 'runtime/rejected.json' })
+  assert.equal(rejected.status, 'submission_rejected')
+  assert.equal(rejected.missing_class, 'LayerUtility: ImageScaleByAspectRatio V2')
+  assert.match(rejected.evidence.submission.sha256, /^[a-f\d]{64}$/)
+  await assert.rejects(f.run(H3, { submission_path: 'runtime/rejected.json' }, { from: 'other' }), /已配置工作区/)
+
+  const promptId = 'h3-target'
+  const event = (type, timestamp, extra = {}) => [type, { prompt_id: promptId, timestamp, ...extra }]
+  const history = {
+    prompt: [0, promptId, { 42: { class_type: 'SamplerCustomAdvanced', inputs: {} } }],
+    status: {
+      completed: true, status_str: 'success',
+      messages: [event('execution_start', 5000), event('execution_success', 19500)],
+    },
+    outputs: { 55: { gifs: [{ type: 'output', filename: 'sample.mp4', subfolder: 'h3' }] } },
+  }
+  const args = {
+    prompt_id: promptId, history_path: 'runtime/history.json', sampler_node_id: '42',
+    progress_path: 'runtime/progress.json', artifact_path: 'outputs/h3/sample.mp4',
+  }
+  f.put(args.history_path, { [promptId]: history })
+  const progress = id => [{ type: 'progress', data: { prompt_id: id, node: '42', value: 4, max: 4 } }]
+  f.put(args.progress_path, progress('other-prompt'))
+  f.put(args.artifact_path, 'non-empty stand-in')
+  assert.equal((await f.run(H3, args)).status, 'unverified')
+  f.put(args.progress_path, progress(promptId))
+  const confirmed = await f.run(H3, args)
+  assert.equal(confirmed.status, 'execution_confirmed')
+  assert.equal(confirmed.execution_seconds, 14.5)
+  assert.equal(confirmed.steps, 4)
+  assert.equal((await f.run(H3, { ...args, artifact_path: 'outputs/wrong.mp4' })).status, 'unverified')
+  f.files.delete('/workspace/' + args.artifact_path)
+  assert.equal((await f.run(H3, args)).status, 'unverified')
+  history.status.messages.push(event('execution_cached', 5010, { nodes: ['42'] }))
+  f.put(args.history_path, { [promptId]: history })
+  assert.equal((await f.run(H3, args)).status, 'sampler_cached')
+})
+
+test('task state survives a new host, rejects stale writes and stays local to the workspace', async () => {
+  const first = fixture()
+  apply(first.ctx)
+  assert.match(first.sections[0].text, /RULES_VERSION=2026-01-01\.1/)
+  const tool = 'workspace_task'
+  const task = await first.run(tool, {
+    action: 'start', subject: 'H3 B group', goal: '检查节点注册', stop: '只读核验',
+    progress: '找到 A 的回执', next: '核对 B 的 /prompt',
+  })
+  const second = fixture({ files: first.files })
+  apply(second.ctx)
+  const locate = { task_id: task.task_id }
+  assert.deepEqual(await second.run(tool, { action: 'read', ...locate }, { from: 'target' }), task)
+  const update = { action: 'update', ...locate, revision: 1, stage: 'blocked', progress: '缺 LayerStyle', next: '读取 traceback' }
+  const outcomes = await Promise.allSettled([second.run(tool, update), second.run(tool, update, { from: 'target' })])
+  assert.equal(outcomes.filter(result => result.status === 'fulfilled').length, 1)
+  assert.equal(outcomes.filter(result => result.status === 'rejected').length, 1)
+  assert.equal((await second.run(tool, { action: 'read', ...locate })).revision, 2)
+  await assert.rejects(second.run(tool, { action: 'read', ...locate }, { from: 'other' }), /已配置工作区/)
+  const readonly = fixture({ files: first.files, mode: 'read-only' })
+  apply(readonly.ctx)
+  await assert.rejects(readonly.run(tool, { ...update, revision: 2 }), /没有写入/)
+})

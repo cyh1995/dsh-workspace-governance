@@ -1,0 +1,6 @@
+- insert:
+    - id: comfy-workspace-governance
+      name: './index.mjs'
+      config:
+        mode: prompt
+        crossSessionApproval: false
