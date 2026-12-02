@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 
 // These are model-facing delivery entry points, including the workspace's reply alias.
 const SEND_TOOLS = new Set(['session_send', 'session_ask', 'session_reply'])
+const TEAM_TARGET_TOOLS = new Set(['send_message', 'interrupt_agent'])
+const TEAM_TOOLS = ['subagent', 'subagent_fork', 'subagent_oar', ...TEAM_TARGET_TOOLS]
 const APPROVAL_MS = 120_000
 
 function deny(exec, reason) {
@@ -9,14 +11,29 @@ function deny(exec, reason) {
   return { kind: 'deny', reason, info: { name: 'WorkspaceApproval', code } }
 }
 
-export function installActionApproval(ctx, crossSessionApproval, controlledTools) {
-  const controlled = new Set(crossSessionApproval ? [...SEND_TOOLS, ...controlledTools] : controlledTools)
+export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval }) {
+  const controlled = new Set(controlledTools)
+  if (crossSessionApproval) for (const name of [...SEND_TOOLS, 'session_send_message']) controlled.add(name)
+  if (teamApproval) for (const name of TEAM_TOOLS) controlled.add(name)
+  const isTrialAction = exec => trialApproval && exec.name === 'workspace_comfy_trial'
+    && ['fetch', 'run'].includes(exec.arguments?.action)
+  const needsApproval = exec => controlled.has(exec.name) || isTrialAction(exec)
   const grants = new WeakMap()
   const requested = new WeakSet()
   const liveAgent = id => ctx.get('agents')?.get(id)
 
+  async function currentTeamTarget(exec, args, signal) {
+    const domain = ctx.get('subagents')
+    if (!domain || typeof args?.agent !== 'string' || !args.agent || args.agent.trim() !== args.agent) {
+      throw new Error('先用 list_agents 核对队友，再提交确切名字。')
+    }
+    const id = await domain.resolveName(exec.agent, args.agent, signal)
+    if (!id || id === exec.agent.id) throw new Error('请选择另一名队友。')
+    return id
+  }
+
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (!controlled.has(exec.name)) return next()
+    if (!needsApproval(exec)) return next()
     const decision = await next()
     if (!['allow', 'ask'].includes(decision.kind)) return decision
     const caller = exec.agent
@@ -47,6 +64,17 @@ export function installActionApproval(ctx, crossSessionApproval, controlledTools
       detail = `${name} → ${id} (${delivery})`
     }
     const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(APPROVAL_MS)])
+    let teamTarget
+    try {
+      if (TEAM_TARGET_TOOLS.has(name)) {
+        teamTarget = await currentTeamTarget(exec, args, signal)
+        detail = `${name} → ${args.agent} (${teamTarget})`
+      } else if (isTrialAction(exec)) {
+        detail = await trialApproval(args, exec)
+      }
+    } catch (error) {
+      return deny(exec, error.message)
+    }
     if (requested.has(exec)) return deny(exec, '本次调用已申请过批准。')
     requested.add(exec)
     let outcome
@@ -68,7 +96,7 @@ export function installActionApproval(ctx, crossSessionApproval, controlledTools
     if (outcome !== 'allowed-once' || signal.aborted) {
       return deny(exec, `本次动作未获批准 (${outcome})。等待用户下一次明确指令。`)
     }
-    const grant = { name, callId, caller, target, args, signal }
+    const grant = { name, callId, caller, target, teamTarget, args, signal }
     if (!matchesGrant(exec, grant)) return deny(exec, '审批期间调用参数或目标发生变化。请重新确认。')
     grants.set(exec, grant)
     return { kind: 'allow' }
@@ -82,17 +110,25 @@ export function installActionApproval(ctx, crossSessionApproval, controlledTools
   }
 
   ctx.tools.guard(exec => {
-    if (controlled.has(exec.name) && !matchesGrant(exec, grants.get(exec))) {
+    if (needsApproval(exec) && !matchesGrant(exec, grants.get(exec))) {
       const { reason, info } = deny(exec, '本次调用没有有效批准，或调用参数和目标已变更。')
       return { reason, info }
     }
   })
 
-  ctx.on('tools/execute', (exec, next) => {
-    if (!controlled.has(exec.name)) return next()
+  ctx.on('tools/execute', async (exec, next) => {
+    if (!needsApproval(exec)) return next()
     const grant = grants.get(exec)
     grants.delete(exec)
-    if (!matchesGrant(exec, grant)) {
+    let targetUnchanged = true
+    if (grant?.teamTarget) {
+      try {
+        targetUnchanged = await currentTeamTarget(exec, grant.args, grant.signal) === grant.teamTarget
+      } catch {
+        targetUnchanged = false
+      }
+    }
+    if (!targetUnchanged || !matchesGrant(exec, grant)) {
       const { reason, info } = deny(exec, '本次批准已失效或已使用。')
       return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
     }

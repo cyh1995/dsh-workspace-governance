@@ -8,6 +8,41 @@ const WAIT_REASONS = ['needs_approval', 'needs_input', 'stop_reached']
 const CONTINUATIONS = ['can_continue', ...WAIT_REASONS, 'criterion_checked']
 const CRITERION_RESULTS = ['met', 'not_met']
 const RECORD_LIMIT = 16 * 1024
+const TASK_DIRECTORY = 'runtime/dsh-governance/tasks'
+export const TRIAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/u
+
+async function taskPath(ctx, files, id, signal) {
+  if (typeof id !== 'string' || !TASK_ID.test(id)) throw new Error('请提供用户指定或交接的任务 ID。')
+  const path = `${TASK_DIRECTORY}/${id}.json`
+  const entries = await Promise.all(['runtime', 'runtime/dsh-governance', TASK_DIRECTORY, path]
+    .map(name => ctx.fs.lstat(name, { cwd: files.cwd }, signal)))
+  if (entries.some(entry => entry?.type === 'symlink')) throw new Error('任务记录需使用真实路径。')
+  return files.target(path)
+}
+
+export async function readWorkspaceTask(ctx, files, id, signal) {
+  const target = await taskPath(ctx, files, id, signal)
+  const stat = await ctx.fs.stat(target, signal)
+  if (stat?.type !== 'file' || stat.size > RECORD_LIMIT) throw new Error('任务记录不存在或大小异常。')
+  const bytes = await ctx.fs.readBytes(target, signal, RECORD_LIMIT)
+  const record = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  if (record?.task_id !== id || !Number.isSafeInteger(record.revision) || record.revision < 1) {
+    throw new Error('任务记录的 ID 或版本无效。')
+  }
+  return { target, stat, record }
+}
+
+function taskLinks(previous, incoming) {
+  const links = { ...previous }
+  for (const [field, pattern] of [['candidate_id', /^[0-9a-f]{12}$/u], ['trial_id', TRIAL_ID]]) {
+    const value = incoming?.[field]
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !pattern.test(value)) throw new Error(`无效的 ${field}`)
+    if (links[field] !== undefined && value !== links[field]) throw new Error(`${field} 已绑定，另一次试验请创建新任务。`)
+    links[field] = value
+  }
+  return Object.keys(links).length ? { links } : {}
+}
 
 async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
   if (!checkpoint || typeof checkpoint !== 'object') {
@@ -41,7 +76,7 @@ async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
     ...(stage === 'ready_for_review' ? { criterion_result } : {}) }
 }
 
-export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
+export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial) {
   return jsonTool({
     name: 'workspace_task',
     description: '按任务 ID 保存或恢复进度。重要迁移和排查可启用 review_required，记录验收标准、卡点与可核对的回执。',
@@ -57,6 +92,11 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
       next: { type: 'string', description: '下一项检查或等待条件' },
       review_required: { type: 'boolean', description: '为重要任务启用卡点和验收回执，也可在旧任务上启用' },
       acceptance: { type: 'string', description: '启用时记录原任务的验收标准' },
+      links: {
+        type: 'object', additionalProperties: false,
+        properties: { candidate_id: { type: 'string' }, trial_id: { type: 'string' } },
+        description: '首次绑定简报候选和本地试验；同一个项目任务的绑定保持固定。',
+      },
       checkpoint: {
         type: 'object',
         additionalProperties: false,
@@ -78,30 +118,20 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const creating = args.action === 'start'
       const id = creating ? randomUUID() : args.task_id
-      if (typeof id !== 'string' || !TASK_ID.test(id)) throw new Error('请提供交接或用户指定的任务 ID。')
-      const parents = ['runtime', 'runtime/dsh-governance', 'runtime/dsh-governance/tasks']
-      const path = `${parents.at(-1)}/${id}.json`
-      const entries = await Promise.all([...parents, path].map(
-        name => fs.lstat(name, { cwd: files.cwd }, signal),
-      ))
-      if (entries.some(entry => entry?.type === 'symlink')) throw new Error('任务记录目录和文件需使用真实路径。')
-      const target = await files.target(path)
+      let target
       let prior
       let intent = { kind: 'createIfAbsent' }
       if (creating) {
+        target = await taskPath(ctx, files, id, signal)
         for (const key of ['subject', 'goal', 'stop']) text(args[key], key, 600)
         prior = { task_id: id, revision: 0, subject: args.subject, goal: args.goal, stop: args.stop }
       } else {
-        const stat = await fs.stat(target, signal)
-        if (stat?.type !== 'file' || stat.size > RECORD_LIMIT) throw new Error('任务记录不存在或大小异常。')
-        const bytes = await fs.readBytes(target, signal, RECORD_LIMIT)
-        prior = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-        if (prior?.task_id !== id || !Number.isSafeInteger(prior.revision) || prior.revision < 1) {
-          throw new Error('任务记录的 ID 或版本无效。')
-        }
+        const existing = await readWorkspaceTask(ctx, files, id, signal)
+        target = existing.target
+        prior = existing.record
         if (args.action === 'read') return prior
         if (prior.revision !== args.revision) throw new Error('任务已更新，请先读取新版本。')
-        intent = { kind: 'replaceIfVersion', version: stat.version }
+        intent = { kind: 'replaceIfVersion', version: existing.stat.version }
       }
       const policy = ctx.get('sandboxPolicy')?.resolve({ session })
       if (!policy || !['workspace-write', 'danger-full-access'].includes(policy.mode)) {
@@ -111,7 +141,9 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
       text(args.next, 'next', 800)
       const stage = args.stage ?? (creating ? 'in_progress' : prior.stage)
       if (!STAGES.includes(stage)) throw new Error('任务阶段无效。')
-      const needsReview = prior.review_required === true || args.review_required === true
+      const links = taskLinks(prior.links, args.links)
+      const linkedTrial = reviewLinkedTrial && links.links?.trial_id
+      const needsReview = linkedTrial || prior.review_required === true || args.review_required === true
       let review = {}
       if (needsReview) {
         const acceptance = prior.acceptance ?? args.acceptance
@@ -120,9 +152,14 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion) {
           ? await checkTaskCheckpoint(files, prior.subject, stage, args.checkpoint) : prior.checkpoint
         review = { review_required: true, acceptance, ...(checkpoint ? { checkpoint } : {}) }
       }
+      if (linkedTrial && stage === 'ready_for_review' && review.checkpoint?.criterion_result === 'met') {
+        if (!prior.links?.trial_id) throw new Error('先绑定试验，再收集同一次运行的产物回执。')
+        review.trial_execution = await reviewLinkedTrial(prior, exec)
+      }
       const record = {
         task_id: id, revision: prior.revision + 1, subject: prior.subject, goal: prior.goal, stop: prior.stop,
         stage, progress: args.progress, next: args.next, updated_by: session.id,
+        ...links,
         updated_at: new Date().toISOString(), rules_version: currentRulesVersion(),
         ...review,
       }

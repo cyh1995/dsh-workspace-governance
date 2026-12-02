@@ -1,4 +1,6 @@
 import { isAbsolute } from 'node:path'
+import { comfyTrialTool } from './comfy-trial.mjs'
+import { teamTool } from './team.mjs'
 import { h3ReceiptTool } from './h3-receipt.mjs'
 import { runStatusTool } from './run-status.mjs'
 import { installActionApproval } from './session-approval.mjs'
@@ -92,17 +94,28 @@ function evidenceTool(ctx, workspaceRoot) {
   }
 }
 
-export function apply(ctx, { mode = 'prompt', crossSessionApproval = false, controlledTools = [], workspaceRoot } = {}) {
+export function apply(ctx, {
+  mode = 'prompt', crossSessionApproval = false, teamApproval = false,
+  controlledTools = [], workspaceRoot, comfyTrialPython,
+} = {}) {
   if (!['verify', 'prompt'].includes(mode)) throw new Error('mode 必须为 verify 或 prompt')
-  if (typeof crossSessionApproval !== 'boolean') throw new Error('crossSessionApproval 必须为布尔值')
+  if (typeof crossSessionApproval !== 'boolean' || typeof teamApproval !== 'boolean') {
+    throw new Error('crossSessionApproval 和 teamApproval 必须为布尔值')
+  }
+  if (comfyTrialPython !== undefined && !['python', 'python3'].includes(comfyTrialPython)) {
+    throw new Error('comfyTrialPython 仅允许 python 或 python3。')
+  }
   if (!Array.isArray(controlledTools) || controlledTools.some(name => typeof name !== 'string' || !/^[\w.:-]+$/u.test(name))) {
     throw new Error('controlledTools 必须是工具确切名称的数组。')
   }
   if (workspaceRoot !== undefined && (typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot))) {
     throw new Error('workspaceRoot 必须是 DSH 宿主上的绝对路径。')
   }
-  if (mode === 'prompt' && (crossSessionApproval || controlledTools.length > 0)) {
-    installActionApproval(ctx, crossSessionApproval, controlledTools)
+  const trial = mode === 'prompt' && comfyTrialPython !== undefined
+    ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython) : undefined
+  if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial)) {
+    installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools,
+      trialApproval: trial?.approvalDetails })
   }
   if (mode === 'verify') {
     ctx.tools.guard(exec => READ_ONLY.has(exec.name) ? undefined : {
@@ -111,7 +124,11 @@ export function apply(ctx, { mode = 'prompt', crossSessionApproval = false, cont
     })
   }
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
-  const policy = () => `项目规则 RULES_VERSION=${currentRulesVersion()}\n${POLICY}`
+  const policy = () => [
+    `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
+    teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
+    trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
+  ].filter(Boolean).join('\n')
   ctx.systemPrompt.section({
     name: 'comfy-workspace:evidence-policy',
     order: 10210,
@@ -120,8 +137,14 @@ export function apply(ctx, { mode = 'prompt', crossSessionApproval = false, cont
   ctx.tools.register(evidenceTool(ctx, workspaceRoot))
   ctx.tools.register(h3ReceiptTool(ctx, workspaceRoot))
   ctx.tools.register(runStatusTool(ctx, workspaceRoot))
-  if (mode === 'prompt') ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion))
+  if (mode === 'prompt') {
+    ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review))
+    ctx.tools.register(teamTool(ctx, workspaceRoot))
+    if (trial) ctx.tools.register(trial.tool)
+  }
   ctx.logger.info(`comfy-workspace-governance: active (${mode})`)
+  if (mode === 'prompt' && teamApproval) ctx.logger.info('comfy-workspace-governance: Team approval enabled')
+  if (trial) ctx.logger.info('comfy-workspace-governance: managed trial tools enabled')
   if (mode === 'prompt' && crossSessionApproval) {
     ctx.logger.info('comfy-workspace-governance: cross-session approval enabled')
   }

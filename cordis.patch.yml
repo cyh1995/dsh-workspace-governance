@@ -4,3 +4,4 @@
       config:
         mode: prompt
         crossSessionApproval: false
+        teamApproval: false

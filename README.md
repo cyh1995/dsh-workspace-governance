@@ -79,3 +79,25 @@ npm test
 ```
 
 离线测试使用替身 DSH 宿主和原始回执格式样本。现场验收从实际日志检查加载模式，再核对一条引用、两段会话之间的一次拒绝和一次批准，以及按 ID 接手任务。
+
+## Agent Team 与受管试验（0.3.0）
+
+保留现有插件 ID 和任务记录。更新已链接的检出后重载选定的 DSH 测试 profile。新装可使用上文的 `link:`。对已有的同 ID 项替换旧链接，核对插件版本与加载日志。
+
+```yaml
+- id: comfy-workspace-governance
+  config:
+    mode: prompt
+    workspaceRoot: 'D:/comfy work space'
+    crossSessionApproval: true
+    teamApproval: true
+    comfyTrialPython: python
+```
+
+- `teamApproval` 默认关闭。在选定 profile 打开后，原生子 Agent 的创建、续发和中断与 cross-session 分别走宿主一次性审批。原生发消息和中断在执行前重核目标。查看成员和管理看板照常。需要另外控制现场注册的工具别名时填入 `controlledTools`。
+- 在根会话开启 DSH **Use Agent Teams**。用 `workspace_task` 创建项目任务，`workspace_team({action:"prepare",task_id,steps})` 在原生看板添加任务。每步有 `key`、`subject`、`description` 和可选的 `after`，依赖步骤先列。创建计划不唤醒 Agent。相同计划在中断后可从已创建的条目继续。`workspace_team({action:"status",task_id})` 返回依赖、领取和完成状态，或说明当前会话缺少 Team 能力。[DSH 原生 Team 工具](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/team/tool-agent-team/README.md)
+- `workspace_task.links` 支持 `candidate_id`、`trial_id`。任务恢复时沿固定的 ID 找候选和试验。另一个试验用另一个项目任务。
+- `comfyTrialPython` 可选 `python` 或 `python3`。配置后提供 `workspace_comfy_trial`，由 DSH 当前 shell 和沙箱策略执行业务仓库里的固定 CLI。先更新业务仓库的 `tools/workflow_trial.py`，从可信项目检出工作。未配置时仍可用看板、任务和原有工具。
+- `workspace_comfy_trial` 的 `preview` 展示与项目任务、试验和操作绑定的清单与哈希。实际 `fetch` 或 `run` 需要相同哈希，并经宿主审批和业务闸门。`status` 只读本地试验状态，`collect` 只按已提交的运行收集回执。已绑定试验的项目任务在提交满足标准的验收回执时，会重核同次运行与成品。受管调用以 DSH 工具入口为准，通用终端、外部下载方式、其他服务端口由现场权限控制。
+
+首次验收在专用测试 profile 做一次拒绝和一次批准，分别观察零副作用和一次预期动作。先用两个只读子任务核对看板依赖和同一计划重入。随后用业务仓库的安装验收手册接试跑。`npm test` 覆盖宿主替身上的审批、部分计划恢复、清单修改拒绝和试验入口，实际加载的 profile 需现场验证。

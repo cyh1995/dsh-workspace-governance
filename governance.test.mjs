@@ -92,7 +92,8 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     return { isError: false }
   })
   const run = (name, args, options) => tools.get(name).execute(args, call(name, args, options))
-  return { ctx, agents, approvalCalls, call, delivered, pre, guard, dispatch, run, put, files, sections, services }
+  const dispatchTo = (exec, next) => listeners.get('tools/execute')(exec, next)
+  return { ctx, agents, approvalCalls, call, delivered, pre, guard, dispatch, dispatchTo, run, put, files, sections, services }
 }
 
 test('one cross-session approval is bound to one call and actual delivery', async () => {
@@ -431,4 +432,183 @@ test('an existing host refreshes the rules version for the prompt and subsequent
   rmSync(rules)
   time += 2_001
   assert.match(section.text(), /RULES_VERSION=unknown/)
+})
+
+test('Team mode asks for native delegation and messaging and pins the resolved target', async () => {
+  let targetId = 'target'
+  const f = fixture()
+  f.services.subagents = { resolveName: async () => targetId }
+  apply(f.ctx, { teamApproval: true })
+  for (const name of ['list_agents', 'team_task_create', 'team_task_list', 'team_task_update']) {
+    const action = f.call(name, {})
+    assert.equal((await f.pre(action)).kind, 'allow')
+    assert.equal(f.guard(action), undefined)
+  }
+  assert.equal(f.approvalCalls.length, 0)
+  for (const name of ['subagent', 'subagent_fork', 'subagent_oar', 'send_message', 'interrupt_agent']) {
+    assert.ok(f.guard(f.call(name, { agent: 'reviewer' })))
+  }
+  const send = f.call('send_message', { agent: 'reviewer', message: 'Read task status' })
+  assert.equal((await f.pre(send)).kind, 'allow')
+  assert.match(f.approvalCalls.at(-1).reason, /reviewer.*target/)
+  targetId = 'other'
+  assert.equal((await f.dispatch(send)).isError, true)
+  const fork = f.call('subagent', { description: 'inspect local nodes', prompt: 'Read-only inspection' })
+  assert.equal((await f.pre(fork)).kind, 'allow')
+  assert.equal((await f.dispatch(fork)).isError, false)
+  assert.equal((await f.dispatch(fork)).isError, true)
+  assert.equal(f.delivered.length, 1)
+  const rejected = fixture({ decision: 'rejected' })
+  apply(rejected.ctx, { teamApproval: true })
+  const denied = rejected.call('subagent', { description: 'inspect local nodes', prompt: 'Read-only inspection' })
+  assert.equal((await rejected.pre(denied)).kind, 'deny')
+  assert.equal((await rejected.dispatch(denied)).isError, true)
+  assert.equal(rejected.delivered.length, 0)
+})
+
+const projectTask = '8064fba0-9213-4721-b125-90a3bcfbd9c9'
+const projectTaskPath = `runtime/dsh-governance/tasks/${projectTask}.json`
+function putProjectTask(f) {
+  f.put(projectTaskPath, { task_id: projectTask, revision: 1, subject: 'Test expression controls',
+    goal: 'Compare one output', stop: 'One test', stage: 'in_progress', links: { trial_id: 'trial-a' } })
+}
+
+test('Team work attaches to one project ID, preserves dependencies and resumes a partial plan', async () => {
+  const f = fixture()
+  const root = f.agents.get('source')
+  const tasks = []
+  let interrupted = true
+  f.services.subagents = { rootOf: () => root }
+  f.services.agentTeams = {
+    isEnabled: () => true, listTasks: () => tasks,
+    async createTask(agent, step, signal) {
+      assert.equal(agent, root)
+      signal.throwIfAborted()
+      if (tasks.length === 1 && interrupted) {
+        interrupted = false
+        throw new Error('Host interrupted')
+      }
+      const task = { ...step, id: `task-${tasks.length + 1}`, revision: 1,
+        ready: step.blockedBy.length === 0, status: 'pending' }
+      tasks.push(task)
+      return task
+    },
+  }
+  putProjectTask(f)
+  apply(f.ctx, { teamApproval: true })
+  const steps = [
+    { key: 'source', subject: 'Source', description: 'Read upstream notes' },
+    { key: 'local', subject: 'Inventory', description: 'Read local inventory' },
+    { key: 'merge', subject: 'Compare', description: 'Compare the two findings', after: ['source', 'local'] },
+  ]
+  const input = { action: 'prepare', task_id: projectTask, steps }
+  await assert.rejects(f.run('workspace_team', input, { from: 'target' }), /根会话/)
+  await assert.rejects(f.run('workspace_team', input), /Host interrupted/)
+  const status = () => f.run('workspace_team', { action: 'status', task_id: projectTask })
+  assert.equal((await status()).tasks.length, 1)
+  const board = await f.run('workspace_team', input)
+  assert.equal(board.tasks.length, 3)
+  assert.deepEqual(board.tasks[2].blocked_by, ['task-1', 'task-2'])
+  assert.equal((await f.run('workspace_team', input)).tasks.length, 3)
+  assert.equal(tasks.length, 3)
+  await assert.rejects(f.run('workspace_team', { ...input,
+    steps: [{ ...steps[0], description: 'Changed' }, ...steps.slice(1)] }), /内容不同/)
+  assert.equal(f.approvalCalls.length, 0)
+  assert.equal(f.delivered.length, 0)
+  delete f.services.agentTeams
+  assert.equal((await status()).status, 'team_unavailable')
+})
+
+test('managed trial preview binds project and gate hash through approval and shell dispatch', async () => {
+  const calls = []
+  let dispatched
+  const f = fixture()
+  putProjectTask(f)
+  f.services.shell = {
+    resolve: spec => spec,
+    execute: async spec => {
+      calls.push(spec)
+      return { result: async () => ({ exitCode: 0, stdout: { text: 'PASS\n{"status":"submitted"}' } }) }
+    },
+  }
+  apply(f.ctx, { comfyTrialPython: 'python' })
+  const gatePath = 'runtime/gates/demo-run.json'
+  const gate = { task_id: 'demo-run', project_task_id: projectTask, trial_id: 'trial-a',
+    permission: { quote: 'Approved scope example', scope: ['gpu'] },
+    workflow: { path: 'workflow.api.json', sha256: 'a'.repeat(64) },
+    gpu: { allowed: true, port: 8192, input_root: 'input', output_root: 'output' } }
+  f.put(gatePath, gate)
+  const options = { action: 'preview', operation: 'run', task_id: projectTask, gate_task_id: 'demo-run' }
+  const preview = await f.run('workspace_comfy_trial', options)
+  assert.equal(preview.gpu.port, 8192)
+  assert.ok(!JSON.stringify(preview).includes(gate.permission.quote))
+  assert.equal(calls.length, 0)
+  const run = { action: 'run', task_id: projectTask, gate_task_id: 'demo-run', gate_sha256: preview.gate_sha256 }
+  const execute = exec => f.dispatchTo(exec, async () => {
+    dispatched = await f.run('workspace_comfy_trial', exec.arguments)
+    return { isError: false }
+  })
+  const stale = f.call('workspace_comfy_trial', run)
+  assert.ok(f.guard(stale))
+  assert.equal((await f.pre(stale)).kind, 'allow')
+  assert.match(f.approvalCalls.at(-1).reason, /8192.*SHA-256/)
+  f.put(gatePath, { ...gate, gpu: { ...gate.gpu, port: 8193 } })
+  await assert.rejects(execute(stale), /已变动/)
+  assert.equal(calls.length, 0)
+  assert.equal((await f.pre(f.call('workspace_comfy_trial', run))).kind, 'deny')
+
+  f.put(gatePath, gate)
+  const permitted = f.call('workspace_comfy_trial', run)
+  assert.equal((await f.pre(permitted)).kind, 'allow')
+  assert.equal((await execute(permitted)).isError, false)
+  assert.equal(dispatched.status, 'submitted')
+  assert.equal((await execute(permitted)).isError, true)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].command, new RegExp(`--task-sha256 ${preview.gate_sha256} --project-task-id ${projectTask}`))
+  assert.equal(calls[0].workdir, '/workspace')
+  assert.equal(calls[0].sandboxPolicy.mode, 'workspace-write')
+  const status = f.call('workspace_comfy_trial', { action: 'status', task_id: projectTask })
+  assert.equal((await f.pre(status)).kind, 'allow')
+  assert.equal(f.guard(status), undefined)
+})
+
+test('project task links can be resumed but cannot silently switch candidates or trials', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  putProjectTask(f)
+  const update = { action: 'update', task_id: projectTask, revision: 1,
+    progress: 'Inventory recorded', next: 'Review plan' }
+  const linked = await f.run('workspace_task', { ...update, links: { candidate_id: 'abcdef012345' } })
+  assert.deepEqual(linked.links, { trial_id: 'trial-a', candidate_id: 'abcdef012345' })
+  await assert.rejects(f.run('workspace_task', { ...update, revision: 2,
+    links: { trial_id: 'different' } }), /已绑定/)
+})
+
+test('a linked trial cannot enter passing review without the artifacts of that project task', async () => {
+  const f = fixture()
+  putProjectTask(f)
+  const prior = JSON.parse(f.files.get(`/workspace/${projectTaskPath}`).body)
+  f.put(projectTaskPath, { ...prior, review_required: true, acceptance: 'Compare the image' })
+  f.files.set('/workspace/assessment.md', { body: 'Compared the candidate and baseline.' })
+  let evidence = { status: 'submitted' }
+  f.services.shell = {
+    resolve: spec => spec,
+    execute: async () => ({ result: async () => ({
+      exitCode: 0, stdout: { text: JSON.stringify(evidence) },
+    }) }),
+  }
+  apply(f.ctx, { comfyTrialPython: 'python' })
+  const update = { action: 'update', task_id: projectTask, revision: 1, stage: 'ready_for_review',
+    progress: 'A/B done', next: 'Read the side by side',
+    checkpoint: { scope: prior.subject, observation: 'The sample meets the criterion',
+      continuation: 'criterion_checked', criterion_result: 'met',
+      evidence: [{ path: 'assessment.md', line: 1, excerpt: 'Compared the candidate and baseline.' }] } }
+  await assert.rejects(f.run('workspace_task', update), /缺少匹配/)
+  evidence = { status: 'rendered', project_task_id: projectTask, trial_id: 'trial-a',
+    prompt_id: 'one-render', evidence: { result: 'runtime/workflow_trials/trial-a/result.json' },
+    artifacts: [{ path: 'render.png' }] }
+  const review = await f.run('workspace_task', update)
+  assert.equal(review.trial_execution.prompt_id, 'one-render')
+  assert.equal(review.trial_execution.artifacts, 1)
+  assert.equal(f.approvalCalls.length, 0)
 })
