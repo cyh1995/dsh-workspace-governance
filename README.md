@@ -68,6 +68,10 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 
 每条引用使用工作区 `path`、`line` 和单行 `excerpt`。工具核对原文后保存路径、行号和哈希。验收人仍要核对这条证据能否支持结论。旧任务的读取、普通工具调用和宿主权限沿用现有方式。
 
+## 插件缺陷和工作项
+
+需要持续跟进的插件缺陷、行为回归和升级任务，用仓库的 [Issue 模板](https://github.com/cyh1995/dsh-workspace-governance/issues/new/choose) 记录。一个问题沿用同一条 Issue。领取时记录负责人、实际插件提交及对应的 DSH 版本或 profile，关联项目任务 ID。关闭前补上变更、实际运行入口和回归证据。涉及宿主行为的结论注明现场复核范围。
+
 ## 从嵌入版迁移
 
 先在测试 profile 加载独立版，填好 `workspaceRoot` 并核验三种工具。切换日常 profile 时，用插件管理器把同 ID 的旧链接替换为独立仓库的 `link:` 路径，同时清理指向嵌入版的 overlay。在同一个 profile 只加载一份实例。确认切换成功后，再同步移除嵌入版的业务仓库提交。需要回滚时，可临时将旧插件检出到独立目录，再按原配置切换链接。
