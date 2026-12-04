@@ -32,6 +32,17 @@ export async function readWorkspaceTask(ctx, files, id, signal) {
   return { target, stat, record }
 }
 
+export async function writeWorkspaceTask(ctx, target, record, intent, exec) {
+  const policy = ctx.get('sandboxPolicy')?.resolve({ session: exec.agent?.session })
+  if (!policy || !['workspace-write', 'danger-full-access'].includes(policy.mode)) {
+    throw new Error('当前会话没有写入任务记录的权限。')
+  }
+  const content = JSON.stringify(record, null, 2) + '\n'
+  if (Buffer.byteLength(content) > RECORD_LIMIT) throw new Error('任务记录超出大小上限，请精简回执。')
+  exec.signal.throwIfAborted()
+  await ctx.fs.writeText(target, content, intent, exec.signal, policy)
+}
+
 function taskLinks(previous, incoming) {
   const links = { ...previous }
   for (const [field, pattern] of [['candidate_id', /^[0-9a-f]{12}$/u], ['trial_id', TRIAL_ID]]) {
@@ -76,12 +87,13 @@ async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
     ...(stage === 'ready_for_review' ? { criterion_result } : {}) }
 }
 
-export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial) {
+export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial, routing) {
   return jsonTool({
     name: 'workspace_task',
     description: '按任务 ID 保存或恢复进度。重要迁移和排查可启用 review_required，记录验收标准、卡点与可核对的回执。',
     properties: {
-      action: { type: 'string', enum: ['start', 'read', 'update'] },
+      action: { type: 'string', enum: ['start', 'read', 'update', ...(routing ? ['assign', 'claim'] : [])] },
+      ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },
       revision: { type: 'integer', minimum: 1, description: '更新时提供上次读到的版本' },
       subject: { type: 'string', description: '新任务的确切对象' },
@@ -112,7 +124,6 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
     },
     required: ['action'],
     async execute(args, exec) {
-      const { fs } = ctx
       const session = exec.agent?.session
       const { signal } = exec
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
@@ -133,9 +144,15 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         if (prior.revision !== args.revision) throw new Error('任务已更新，请先读取新版本。')
         intent = { kind: 'replaceIfVersion', version: existing.stat.version }
       }
-      const policy = ctx.get('sandboxPolicy')?.resolve({ session })
-      if (!policy || !['workspace-write', 'danger-full-access'].includes(policy.mode)) {
-        throw new Error('当前会话没有写入任务记录的权限。')
+      if (args.action === 'assign' || args.action === 'claim') {
+        if (!routing) throw new Error('当前 profile 未配置固定派单。')
+        const record = routing.changeAssignment(args, prior, exec)
+        if (record !== prior) await writeWorkspaceTask(ctx, target, record, intent, exec)
+        return routing.assignmentReceipt(args.action, record)
+      }
+      if (args.action !== 'start' && args.action !== 'update') throw new Error('未知的工作区任务操作。')
+      if (prior.assignment && (prior.assignment.owner_session !== session.id || !prior.assignment.claimed_at)) {
+        throw new Error('已派单任务由指定执行会话领取后更新。')
       }
       text(args.progress, 'progress', 2000)
       text(args.next, 'next', 800)
@@ -157,16 +174,14 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         review.trial_execution = await reviewLinkedTrial(prior, exec)
       }
       const record = {
+        ...(prior.assignment ? { assignment: prior.assignment } : {}),
         task_id: id, revision: prior.revision + 1, subject: prior.subject, goal: prior.goal, stop: prior.stop,
         stage, progress: args.progress, next: args.next, updated_by: session.id,
         ...links,
         updated_at: new Date().toISOString(), rules_version: currentRulesVersion(),
         ...review,
       }
-      const content = JSON.stringify(record, null, 2) + '\n'
-      if (Buffer.byteLength(content) > RECORD_LIMIT) throw new Error('任务记录超出大小上限，请精简回执。')
-      signal.throwIfAborted()
-      await fs.writeText(target, content, intent, signal, policy)
+      await writeWorkspaceTask(ctx, target, record, intent, exec)
       return record
     },
   })

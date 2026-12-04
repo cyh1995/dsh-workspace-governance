@@ -50,6 +50,26 @@ dsh plugin --profile governance-test add "link:$bundlePath"
 
 审批绑定调用 ID、发起会话和完整参数，跨会话还绑定当前目标。参数改变、取消或宿主审批记录写入失败时，调用会返回拒绝结果。核对许可用会话日志里的 `approval/asked` 和 `approval/decided`，工具结果用于确认实际执行。要求人工批准的 profile 需验证实际应答渠道。[DSH 审计事件](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/approval.md#dispatch-and-audit)
 
+## 固定分工派单（0.3.1）
+
+使用现有 `dsh-cross-session`。从 `session_list` 核对主管和 `picture` 的实际会话 ID，在已获用户授权的 profile 中一次性绑定。其他角色可在 `routes` 中登记。主管和接单者需要在当前宿主开着，并位于已配置工作区内。
+
+```yaml
+mode: prompt
+workspaceRoot: 'D:/comfy work space'
+crossSessionApproval: true
+taskRouting:
+  supervisorSession: '<Supervisor 会话 ID>'
+  routes:
+    picture: '<picture 会话 ID>'
+```
+
+1. 主管对已交办任务调用 `workspace_task start` 保存目标和停点，再调用 `assign`，带任务 ID、当前 `revision` 和角色（如 `picture`）。分工明确时自行选择，归属不明确时请用户决定。
+2. 使用回执的 `dispatch` 参数原样调用 `session_send`。固定消息只含任务 ID 和指令版本，使用排队方式。插件核对主管、接收会话、任务、版本和参数，在实际投递前记录调用 ID。已记录的尝试先查原投递和领取回执。会话未开时保留待办。
+3. 指定接收会话收到任务后，用 `workspace_task read` 查当前版本，再用 `claim` 领取。领取后由该会话更新并执行受管试验。试验下载和 GPU 仍各自经许可。任意文本、追问、回复、强插消息和新增子 Agent 走原工具政策。
+
+先用只读任务确认实际投递是一次、无逐条审批、接收者能领取。记录任务 ID、实际调用 ID 和领取回执。检查未配置角色、错误接收者以及重复发送产生零投递。通用终端、外部 HTTP 和文件入口的权限以宿主配置为准。 [跨会话排队语义](https://github.com/xyzYaeMiko/dsh-cross-session#how-it-works)
+
 ## 按已有回执核对进度
 
 - `workspace_run_status` 需要 `manifest_path` 与确切 `job_id`，返回最近一行的记录时间、`prompt_id`、相关哈希和归档文件是否存在。`present` 表示文件与记录的大小相符或旧记录未提供大小。要判断当前队列状态，继续按 `prompt_id` 读取实例的队列或历史。

@@ -5,6 +5,7 @@ import { h3ReceiptTool } from './h3-receipt.mjs'
 import { runStatusTool } from './run-status.mjs'
 import { installActionApproval } from './session-approval.mjs'
 import { taskTool } from './tasks.mjs'
+import { taskRouting as createTaskRouting } from './task-routing.mjs'
 import { checkCitations, CITATION, liveRulesVersion, text, workspaceFiles } from './workspace.mjs'
 
 export const name = 'comfy-workspace-governance'
@@ -96,7 +97,7 @@ function evidenceTool(ctx, workspaceRoot) {
 
 export function apply(ctx, {
   mode = 'prompt', crossSessionApproval = false, teamApproval = false,
-  controlledTools = [], workspaceRoot, comfyTrialPython,
+  controlledTools = [], workspaceRoot, comfyTrialPython, taskRouting,
 } = {}) {
   if (!['verify', 'prompt'].includes(mode)) throw new Error('mode 必须为 verify 或 prompt')
   if (typeof crossSessionApproval !== 'boolean' || typeof teamApproval !== 'boolean') {
@@ -111,11 +112,15 @@ export function apply(ctx, {
   if (workspaceRoot !== undefined && (typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot))) {
     throw new Error('workspaceRoot 必须是 DSH 宿主上的绝对路径。')
   }
+  if (taskRouting !== undefined && (mode !== 'prompt' || !crossSessionApproval)) {
+    throw new Error('固定派单需要 prompt 模式及 crossSessionApproval。')
+  }
+  const routing = taskRouting === undefined ? undefined : createTaskRouting(ctx, workspaceRoot, taskRouting)
   const trial = mode === 'prompt' && comfyTrialPython !== undefined
     ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython) : undefined
   if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial)) {
     installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools,
-      trialApproval: trial?.approvalDetails })
+      trialApproval: trial?.approvalDetails, taskRouting: routing })
   }
   if (mode === 'verify') {
     ctx.tools.guard(exec => READ_ONLY.has(exec.name) ? undefined : {
@@ -126,6 +131,7 @@ export function apply(ctx, {
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const policy = () => [
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
+    routing && `固定派单角色：${routing.keys.join('、')}。主管按工作内容选择唯一角色，只有归属不明才问用户。先记录任务，再用 workspace_task assign，使用回执中的 session_send 参数原样排队发送。目标会话先读原任务再 claim。目标暂时不可用时保留待办。已有派单尝试先核对回执。其他消息及受限操作仍按各自许可。`,
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')
@@ -138,7 +144,7 @@ export function apply(ctx, {
   ctx.tools.register(h3ReceiptTool(ctx, workspaceRoot))
   ctx.tools.register(runStatusTool(ctx, workspaceRoot))
   if (mode === 'prompt') {
-    ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review))
+    ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing))
     ctx.tools.register(teamTool(ctx, workspaceRoot))
     if (trial) ctx.tools.register(trial.tool)
   }

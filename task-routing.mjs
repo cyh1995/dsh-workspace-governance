@@ -1,0 +1,92 @@
+import { readWorkspaceTask, writeWorkspaceTask } from './tasks.mjs'
+import { workspaceFiles } from './workspace.mjs'
+
+const MESSAGE_PREFIX = '接收工作区任务 '
+const MESSAGE = /^接收工作区任务 ([\da-f-]{36})，指令版本 ([1-9][0-9]*)$/u
+const SEND_KEYS = new Set(['session', 'message', 'mode', 'force_insert'])
+
+function sessionId(value) {
+  return typeof value === 'string' && /^[\w.-]{1,128}$/u.test(value)
+}
+
+function revised(record, assignment, caller) {
+  return { ...record, assignment, revision: record.revision + 1, updated_by: caller,
+    updated_at: new Date().toISOString() }
+}
+
+export function taskRouting(ctx, workspaceRoot, config) {
+  const { supervisorSession, routes } = config ?? {}
+  const entries = routes && typeof routes === 'object' && !Array.isArray(routes) ? Object.entries(routes) : []
+  if (!workspaceRoot || !sessionId(supervisorSession) || !entries.length ||
+    entries.some(([key, id]) => !/^[a-z][a-z0-9_-]{0,31}$/u.test(key) || !sessionId(id) || id === supervisorSession)) {
+    throw new Error('taskRouting 需要 workspaceRoot、主管会话 ID 和指向其他会话 ID 的 routes。')
+  }
+  const targets = new Map(entries)
+  const live = id => ctx.get('agents')?.get(id)
+  const verifiedSession = (agent, id) => Boolean(id && agent?.session?.id === id && live(id) === agent)
+
+  return {
+    keys: [...targets.keys()],
+    changeAssignment(args, record, exec) {
+      const prior = record.assignment
+      if (args.action === 'claim') {
+        const owner = prior?.owner_session
+        if (!verifiedSession(exec.agent, owner) || targets.get(prior?.route) !== owner || !prior?.dispatch_call_id) {
+          throw new Error('请由已派发任务的指定执行会话领取。')
+        }
+        if (prior.claimed_at) return record
+        if (record.stage !== 'in_progress') throw new Error('请先核对任务的当前状态和停点。')
+        return revised(record, { ...prior, claimed_at: new Date().toISOString() }, owner)
+      }
+      if (!verifiedSession(exec.agent, supervisorSession)) throw new Error('固定派单由配置的 Supervisor 会话发起。')
+      const owner = targets.get(args.route)
+      if (!owner) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
+      if (prior) {
+        if (prior.route !== args.route || prior.owner_session !== owner) throw new Error('任务已分配，改派按现行交棒规则。')
+        return record
+      }
+      if (record.stage !== 'in_progress') throw new Error('仅可对已确认范围且正待分配的任务首次派单。')
+      return revised(record, {
+        route: args.route, owner_session: owner, assigned_by: supervisorSession,
+        task_revision: record.revision + 1, assigned_at: new Date().toISOString(),
+      }, supervisorSession)
+    },
+    assignmentReceipt(action, record) {
+      const assignment = record.assignment
+      if (action !== 'assign' || assignment.dispatch_call_id || record.stage !== 'in_progress') return record
+      return { ...record, dispatch: {
+        session: assignment.owner_session,
+        message: `${MESSAGE_PREFIX}${record.task_id}，指令版本 ${assignment.task_revision}`,
+        mode: 'queue',
+      } }
+    },
+    isDispatch(name, args) {
+      return name === 'session_send' && typeof args?.message === 'string' && args.message.startsWith(MESSAGE_PREFIX)
+    },
+    async checkDispatch(exec, args, target, { recordAttempt = false } = {}) {
+      const message = MESSAGE.exec(args.message)
+      if (!message || args.mode !== 'queue' || (args.force_insert !== undefined && args.force_insert !== false) ||
+        Object.keys(args).some(name => !SEND_KEYS.has(name)) || !verifiedSession(exec.agent, supervisorSession) ||
+        !verifiedSession(target, args.session)) {
+        throw new Error('固定派单仅接受配置会话的原始排队参数。')
+      }
+      const files = await workspaceFiles(ctx, workspaceRoot, exec)
+      await workspaceFiles(ctx, workspaceRoot, { ...exec, agent: target })
+      const existing = await readWorkspaceTask(ctx, files, message[1], exec.signal)
+      const assignment = existing.record.assignment
+      if (existing.record.stage !== 'in_progress' || assignment?.assigned_by !== supervisorSession ||
+        assignment.owner_session !== args.session || targets.get(assignment.route) !== args.session ||
+        String(assignment.task_revision) !== message[2]) {
+        throw new Error('派单目标、状态或指令版本已变化。读取原任务后核对。')
+      }
+      if (assignment.dispatch_call_id) throw new Error('已记录派单尝试。请查原投递或领取回执。')
+      if (existing.record.revision !== assignment.task_revision) throw new Error('任务版本已变化。读取原任务后核对。')
+      if (recordAttempt) {
+        const record = revised(existing.record, {
+          ...assignment, dispatch_call_id: exec.callId, dispatch_attempted_at: new Date().toISOString(),
+        }, supervisorSession)
+        await writeWorkspaceTask(ctx, existing.target, record, { kind: 'replaceIfVersion', version: existing.stat.version }, exec)
+      }
+    },
+  }
+}

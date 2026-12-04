@@ -11,7 +11,7 @@ function deny(exec, reason) {
   return { kind: 'deny', reason, info: { name: 'WorkspaceApproval', code } }
 }
 
-export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval }) {
+export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval, taskRouting }) {
   const controlled = new Set(controlledTools)
   if (crossSessionApproval) for (const name of [...SEND_TOOLS, 'session_send_message']) controlled.add(name)
   if (teamApproval) for (const name of TEAM_TOOLS) controlled.add(name)
@@ -39,7 +39,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     const caller = exec.agent
     const { name, callId } = exec
     const approval = ctx.get('approval')
-    if (!approval || !caller?.session || !exec.definition || !callId || exec.signal.aborted) {
+    if (!caller?.session || !exec.definition || !callId || exec.signal.aborted) {
       return deny(exec, '当前调用没有可用的交互审批。')
     }
     let args
@@ -63,6 +63,18 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
       const delivery = force === true ? 'force_insert' : (mode ?? 'queue')
       detail = `${name} → ${id} (${delivery})`
     }
+    if (taskRouting?.isDispatch(name, args)) {
+      try {
+        await taskRouting.checkDispatch(exec, args, target)
+      } catch (error) {
+        return deny(exec, error.message)
+      }
+      const grant = { name, callId, caller, target, args, signal: exec.signal, routed: true }
+      if (!matchesGrant(exec, grant)) return deny(exec, '派单参数或目标已变化。')
+      grants.set(exec, grant)
+      return { kind: 'allow' }
+    }
+    if (!approval) return deny(exec, '当前调用没有可用的交互审批。')
     const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(APPROVAL_MS)])
     let teamTarget
     try {
@@ -131,6 +143,15 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     if (!targetUnchanged || !matchesGrant(exec, grant)) {
       const { reason, info } = deny(exec, '本次批准已失效或已使用。')
       return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
+    }
+    if (grant.routed) {
+      try {
+        await taskRouting.checkDispatch(exec, grant.args, grant.target, { recordAttempt: true })
+        if (!matchesGrant(exec, grant)) throw new Error('派单参数或目标已变化。请核对原任务回执。')
+      } catch (error) {
+        const { reason, info } = deny(exec, error.message)
+        return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
+      }
     }
     return next()
   })

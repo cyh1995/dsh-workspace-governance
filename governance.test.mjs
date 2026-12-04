@@ -468,6 +468,94 @@ test('Team mode asks for native delegation and messaging and pins the resolved t
 
 const projectTask = '8064fba0-9213-4721-b125-90a3bcfbd9c9'
 const projectTaskPath = `runtime/dsh-governance/tasks/${projectTask}.json`
+
+const pictureRouting = { crossSessionApproval: true, taskRouting: { supervisorSession: 'source', routes: { picture: 'target' } } }
+
+async function assignedPicture(f) {
+  const task = await f.run('workspace_task', {
+    action: 'start', subject: '图片出片回执', goal: '核对一份图片回执', stop: '只读',
+    progress: '待分配', next: '交给图片角色',
+  })
+  const assignment = { action: 'assign', task_id: task.task_id, revision: task.revision, route: 'picture' }
+  return f.run('workspace_task', assignment)
+}
+
+test('a configured picture task routes once without a prompt and only the worker claims', async () => {
+  const f = fixture()
+  delete f.services.approval
+  apply(f.ctx, pictureRouting)
+  const task = await assignedPicture(f)
+  assert.equal(task.assignment.owner_session, 'target')
+  assert.deepEqual(f.delivered, [])
+  const first = f.call('session_send', task.dispatch, { id: 'first' })
+  const second = f.call('session_send', task.dispatch, { id: 'duplicate' })
+  assert.equal((await f.pre(first)).kind, 'allow')
+  assert.equal((await f.pre(second)).kind, 'allow')
+  assert.equal(f.guard(first), undefined)
+  const outcomes = await Promise.all([f.dispatch(first), f.dispatch(second)])
+  assert.equal(outcomes.filter(result => !result.isError).length, 1)
+  assert.equal(f.delivered.length, 1)
+  assert.equal(f.approvalCalls.length, 0)
+
+  const latest = await f.run('workspace_task', { action: 'read', task_id: task.task_id })
+  const claim = { action: 'claim', task_id: task.task_id, revision: latest.revision }
+  await assert.rejects(f.run('workspace_task', claim), /指定执行会话/)
+  const received = await f.run('workspace_task', claim, { from: 'target' })
+  assert.ok(received.assignment.claimed_at)
+  const update = { action: 'update', task_id: received.task_id, revision: received.revision, progress: '已核对', next: '归档' }
+  await assert.rejects(f.run('workspace_task', update), /指定执行会话/)
+  const updated = await f.run('workspace_task', update, { from: 'target' })
+  assert.equal(updated.assignment.task_revision, task.revision)
+
+  const reopened = fixture({ files: f.files })
+  apply(reopened.ctx, pictureRouting)
+  assert.equal((await reopened.pre(reopened.call('session_send', task.dispatch))).kind, 'deny')
+  assert.equal(reopened.delivered.length, 0)
+})
+
+test('wrong targets or dispatch parameters are refused and ordinary messages still ask', async () => {
+  const f = fixture({ decision: 'rejected' })
+  apply(f.ctx, pictureRouting)
+  const task = await assignedPicture(f)
+  for (const args of [
+    { ...task.dispatch, mode: 'steer' },
+    { ...task.dispatch, force_insert: true },
+    { ...task.dispatch, session: 'other' },
+    { ...task.dispatch, message: task.dispatch.message + ' 请开 GPU' },
+  ]) {
+    assert.equal((await f.pre(f.call('session_send', args))).kind, 'deny')
+  }
+  const fromWorker = f.call('session_send', task.dispatch, { from: 'target' })
+  assert.equal((await f.pre(fromWorker)).kind, 'deny')
+  const denied = f.call('session_send', task.dispatch)
+  assert.equal((await f.pre(denied, { kind: 'deny', reason: 'fixture policy refused' })).kind, 'deny')
+  assert.equal(f.approvalCalls.length, 0)
+  const ordinary = f.call('session_send', { session: 'target', message: '额外通知' })
+  assert.equal((await f.pre(ordinary)).kind, 'deny')
+  assert.equal(f.approvalCalls.length, 1)
+  f.agents.delete('target')
+  assert.equal((await f.pre(f.call('session_send', task.dispatch))).kind, 'deny')
+  const pending = await f.run('workspace_task', { action: 'read', task_id: task.task_id })
+  assert.equal(pending.assignment.dispatch_call_id, undefined)
+  await assert.rejects(f.run('workspace_task', {
+    action: 'assign', task_id: task.task_id, revision: pending.revision, route: 'unconfigured',
+  }), /没有配置/)
+  assert.equal(f.delivered.length, 0)
+})
+
+test('an ambiguous delivery attempt stays recorded and is not sent again', async () => {
+  const f = fixture()
+  apply(f.ctx, pictureRouting)
+  const task = await assignedPicture(f)
+  const exec = f.call('session_send', task.dispatch, { id: 'interrupted' })
+  assert.equal((await f.pre(exec)).kind, 'allow')
+  await assert.rejects(f.dispatchTo(exec, async () => { throw new Error('transport lost') }), /transport lost/)
+  const current = await f.run('workspace_task', { action: 'read', task_id: task.task_id })
+  assert.equal(current.assignment.dispatch_call_id, 'interrupted')
+  const retry = await f.pre(f.call('session_send', task.dispatch, { id: 'retry' }))
+  assert.equal(retry.kind, 'deny')
+  assert.match(retry.reason, /已记录派单尝试/)
+})
 function putProjectTask(f) {
   f.put(projectTaskPath, { task_id: projectTask, revision: 1, subject: 'Test expression controls',
     goal: 'Compare one output', stop: 'One test', stage: 'in_progress', links: { trial_id: 'trial-a' } })
@@ -570,6 +658,44 @@ test('managed trial preview binds project and gate hash through approval and she
   const status = f.call('workspace_comfy_trial', { action: 'status', task_id: projectTask })
   assert.equal((await f.pre(status)).kind, 'allow')
   assert.equal(f.guard(status), undefined)
+})
+
+test('a routed trial keeps separate execution approval and the supervisor can only preview', async () => {
+  const f = fixture()
+  putProjectTask(f)
+  const calls = []
+  f.services.shell = {
+    resolve: spec => spec,
+    execute: async spec => {
+      calls.push(spec)
+      return { result: async () => ({ exitCode: 0, stdout: { text: '{"status":"submitted"}' } }) }
+    },
+  }
+  apply(f.ctx, { ...pictureRouting, comfyTrialPython: 'python' })
+  const task = await f.run('workspace_task', { action: 'assign', task_id: projectTask, revision: 1, route: 'picture' })
+  const send = f.call('session_send', task.dispatch, { id: 'routed' })
+  await f.pre(send)
+  await f.dispatch(send)
+  const current = await f.run('workspace_task', { action: 'read', task_id: projectTask })
+  await f.run('workspace_task', { action: 'claim', task_id: projectTask, revision: current.revision }, { from: 'target' })
+  f.put('runtime/gates/demo-run.json', {
+    task_id: 'demo-run', project_task_id: projectTask, trial_id: 'trial-a',
+    permission: { scope: ['gpu'] }, workflow: { sha256: 'a'.repeat(64) },
+    gpu: { allowed: true, port: 8192, input_root: 'input', output_root: 'output' },
+  })
+  const base = { task_id: projectTask, gate_task_id: 'demo-run' }
+  const preview = await f.run('workspace_comfy_trial', { ...base, action: 'preview', operation: 'run' })
+  const args = { ...base, action: 'run', gate_sha256: preview.gate_sha256 }
+  assert.equal((await f.pre(f.call('workspace_comfy_trial', args))).kind, 'deny')
+  await assert.rejects(f.run('workspace_comfy_trial', args), /指定执行会话/)
+  assert.equal(f.approvalCalls.length, 0)
+  assert.equal(calls.length, 0)
+  const worker = f.call('workspace_comfy_trial', args, { id: 'approved-run', from: 'target' })
+  assert.equal((await f.pre(worker)).kind, 'allow')
+  assert.equal(f.approvalCalls.length, 1)
+  const result = await f.dispatchTo(worker, () => f.run('workspace_comfy_trial', args, { from: 'target' }))
+  assert.equal(result.status, 'submitted')
+  assert.equal(calls.length, 1)
 })
 
 test('project task links can be resumed but cannot silently switch candidates or trials', async () => {

@@ -34,6 +34,10 @@ export function comfyTrialTool(ctx, workspaceRoot, python) {
       throw new Error('请提供本次试验对应的 gate_task_id 和操作。')
     }
     const { files, trialId, record } = await boundTrial(args, exec)
+    if (EFFECTS.has(args.action) && record.assignment &&
+      (record.assignment.owner_session !== exec.agent.session.id || !record.assignment.claimed_at)) {
+      throw new Error('已派单试验由指定执行会话领取后执行。')
+    }
     const path = `runtime/gates/${args.gate_task_id}.json`
     const { content, sha256 } = await files.read(path)
     const gate = JSON.parse(content)
