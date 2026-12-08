@@ -2,7 +2,7 @@
 
 DeepSeek Harness 的工作区治理插件。适合需要跨会话协作、可核对的执行回执和可恢复任务进度的项目。
 
-同仓库另有独立安装包 [DSH Turn Recovery](plugins/dsh-turn-recovery/README.md)，提供按会话隔离的回合续跑和本地取证日志。
+按会话隔离的回合续跑和本地取证日志由独立插件 [DSH Turn Recovery](https://github.com/cyh1995/dsh-turn-recovery) 提供。它可安装到同一个普通工作 profile。
 
 ## 功能
 

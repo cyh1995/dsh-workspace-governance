@@ -1,5 +1,0 @@
-- insert:
-    - id: dsh-turn-recovery
-      name: './index.mjs'
-      config:
-        mode: observe
