@@ -36,6 +36,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
   }
   let version = 0
   const fs = {
+    processPath: target => target,
     processPathFromHostPath: value => {
       assert.equal(value, workspaceRoot)
       return '/workspace'
@@ -65,6 +66,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
   }
   const ctx = {
     get: name => services[name],
+    provide: (name, value) => { services[name] = value },
     on: (name, fn) => listeners.set(name, fn),
     tools: {
       guard: fn => guards.push(fn),
@@ -737,4 +739,137 @@ test('a linked trial cannot enter passing review without the artifacts of that p
   assert.equal(review.trial_execution.prompt_id, 'one-render')
   assert.equal(review.trial_execution.artifacts, 1)
   assert.equal(f.approvalCalls.length, 0)
+})
+
+function taskSession(f, from = 'source') {
+  const agent = f.agents.get(from)
+  const events = []
+  let turn = 0
+  let step = 0
+  const append = (type, data) => events.push({ type, seq: events.length + 1, data: { turn, step, ...data } })
+  agent.session.snapshotEvents = () => events
+  function result(name, args, content, meta, isError = false) {
+    step += 1
+    const callId = 'call-' + events.length
+    append('tool/call', { name, callId, arguments: JSON.stringify(args) })
+    append('tool/result', {
+      message: { toolCallId: callId, role: 'tool', content: [{ type: 'text', text: content }], isError }, meta,
+    })
+  }
+  return {
+    start() { turn += 1; step = 0; append('turn/start', {}) },
+    end() { append('turn/end', { reason: { kind: 'completed' } }) },
+    async task(args) {
+      const record = await f.run('workspace_task', args, { from })
+      result('workspace_task', args, JSON.stringify(record))
+      return record
+    },
+    read(path, { actualPath = path, meta = true, isError = false } = {}) {
+      result('read', { file_path: path }, 'test contents', meta ? { path: actualPath, totalLines: 1 } : undefined, isError)
+    },
+    recovery: () => f.services.workspaceTaskRecovery.inspect({ agent, turn, events, signal: new AbortController().signal }),
+  }
+}
+
+const trackedReadTask = {
+  action: 'start', subject: '检查文件', goal: '逐项检查三个文件', stop: '完成三项只读检查',
+  progress: '开始', next: '检查已登记文件', required_reads: ['A.txt', 'B.txt', 'C.txt'],
+}
+
+test('registered task reports only missing reads and rejects premature review', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const s = taskSession(f)
+  s.start()
+  s.read('/workspace/C.txt') // A previous unrelated read cannot count toward this task.
+  const record = await s.task(trackedReadTask)
+  s.read('A.txt', { actualPath: '/workspace/A.txt' })
+  s.read('B.txt', { actualPath: '/unrelated/B.txt' })
+  s.read('/workspace/B.txt', { isError: true })
+  s.read('/workspace/B.txt', { meta: false })
+  assert.deepEqual(await s.recovery(), {
+    task_id: record.task_id, revision: 1, status: 'ready', completed: 1,
+    remaining: ['/workspace/B.txt', '/workspace/C.txt'],
+  })
+
+  const review = { action: 'update', task_id: record.task_id, revision: 1,
+    stage: 'ready_for_review', progress: '核对完毕', next: '提交复核' }
+  await assert.rejects(s.task(review), /缺少成功读取/)
+  await assert.rejects(s.task({ ...review, required_reads: ['A.txt'] }), /已登记/)
+  s.read('/workspace/B.txt')
+  s.read('/workspace/C.txt')
+  assert.equal((await s.recovery()).status, 'covered')
+  const done = await s.task(review)
+  assert.equal(done.stage, 'ready_for_review')
+  assert.equal((await s.recovery()).status, 'waiting')
+})
+
+test('current-turn binding is explicit, reuses past receipts, and refuses stale ownership', async () => {
+  const f = fixture()
+  apply(f.ctx)
+  const s = taskSession(f)
+  s.start()
+  const record = await s.task(trackedReadTask)
+  s.read('/workspace/A.txt')
+  s.end()
+  s.start()
+  await s.task({ action: 'read', task_id: record.task_id })
+  assert.equal(await s.recovery(), undefined)
+
+  const bind = { action: 'bind', task_id: record.task_id, revision: record.revision }
+  await assert.rejects(f.run('workspace_task', bind, { from: 'target' }), /执行会话/)
+  await s.task(bind)
+  assert.deepEqual((await s.recovery()).remaining, ['/workspace/B.txt', '/workspace/C.txt'])
+  f.put('runtime/dsh-governance/tasks/' + record.task_id + '.json', { ...record, revision: 2 })
+  assert.equal((await s.recovery()).status, 'stale')
+})
+
+test('managed reads respect workspace bounds and configured read approvals', async () => {
+  const f = fixture()
+  apply(f.ctx, { controlledTools: ['read'] })
+  const s = taskSession(f)
+  s.start()
+  await assert.rejects(s.task({ ...trackedReadTask, required_reads: ['../outside.txt'] }), /普通相对路径/)
+  const record = await s.task(trackedReadTask)
+  assert.equal((await s.recovery()).status, 'waiting')
+  assert.equal((await s.recovery()).task_id, record.task_id)
+})
+
+test('managed reads defer to native background work and require an available read tool', async () => {
+  const f = fixture()
+  f.ctx.tools.get = () => undefined
+  apply(f.ctx)
+  const s = taskSession(f)
+  s.start()
+  await s.task(trackedReadTask)
+  assert.equal((await s.recovery()).status, 'read_unavailable')
+  f.ctx.tools.get = (name, agent) => name === 'read' && agent === f.agents.get('source')
+  const jobs = [{ owner: 'target', status: 'running' }, { owner: 'source', status: 'stopping' }]
+  f.services.jobs = { list: caller => caller === 'source' ? jobs : [] }
+  assert.equal((await s.recovery()).status, 'background_running')
+  jobs[1].status = 'completed'
+  assert.equal((await s.recovery()).status, 'ready')
+})
+
+test('a managed task binds to the assigned session only after it claims', async () => {
+  const f = fixture()
+  apply(f.ctx, pictureRouting)
+  const source = taskSession(f)
+  source.start()
+  const record = await source.task(trackedReadTask)
+  source.read('/workspace/A.txt')
+  const assigned = await source.task({ action: 'assign', route: 'picture', task_id: record.task_id, revision: 1 })
+  assert.equal((await source.recovery()).status, 'stale')
+  const send = f.call('session_send', assigned.dispatch, { id: 'send-managed-reads' })
+  await f.pre(send)
+  await f.dispatch(send)
+  const offered = await f.run('workspace_task', { action: 'read', task_id: record.task_id })
+
+  const target = taskSession(f, 'target')
+  target.start()
+  assert.equal(await target.recovery(), undefined)
+  await target.task({ action: 'claim', task_id: record.task_id, revision: offered.revision })
+  assert.deepEqual((await target.recovery()).remaining, ['/workspace/A.txt', '/workspace/B.txt', '/workspace/C.txt'])
+  target.read('/workspace/A.txt')
+  assert.equal((await target.recovery()).completed, 1)
 })

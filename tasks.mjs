@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { checkCitations, CITATION, jsonTool, text, workspaceFiles } from './workspace.mjs'
+import { foldTaskReads, MAX_REQUIRED_READS, readCheckOwner, readProgress, requiredReadPaths, sameRequiredReads, sessionEvents } from './task-reads.mjs'
 
 const TASK_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u
 const STAGES = ['in_progress', 'waiting', 'blocked', 'handoff', 'ready_for_review']
@@ -41,6 +42,38 @@ export async function writeWorkspaceTask(ctx, target, record, intent, exec) {
   if (Buffer.byteLength(content) > RECORD_LIMIT) throw new Error('任务记录超出大小上限，请精简回执。')
   exec.signal.throwIfAborted()
   await ctx.fs.writeText(target, content, intent, exec.signal, policy)
+}
+
+export function taskRecoveryService(ctx, workspaceRoot, controlledTools) {
+  return {
+    async inspect({ agent, turn, events, signal }) {
+      const start = events.findLastIndex(event => event.type === 'turn/start' && event.data?.turn === turn)
+      if (start < 0 || !events.slice(start + 1).some(event => event.type === 'tool/call' &&
+        event.data?.turn === turn && event.data.name === 'workspace_task')) return undefined
+
+      const state = foldTaskReads(events)
+      if (state.turn !== turn || !state.binding) return undefined
+      const { task_id, revision, required_reads } = state.binding
+      const files = await workspaceFiles(ctx, workspaceRoot, { agent, signal })
+      const { record } = await readWorkspaceTask(ctx, files, task_id, signal)
+      const id = { task_id, revision: record.revision }
+      if (record.revision !== revision || !sameRequiredReads(record.required_reads, required_reads) ||
+        !readCheckOwner(record, agent.session.id)) return { ...id, status: 'stale' }
+      if (record.stage !== 'in_progress' || (record.checkpoint?.stage === record.stage &&
+        WAIT_REASONS.includes(record.checkpoint.continuation))) {
+        return { ...id, status: 'waiting' }
+      }
+      const progress = await readProgress(ctx, files, record, state.receipts.get(task_id))
+      if (!progress.remaining.length) return { ...id, ...progress, status: 'covered' }
+      if (controlledTools.includes('read')) return { ...id, ...progress, status: 'waiting' }
+      if (ctx.tools.get && !ctx.tools.get('read', agent)) return { ...id, ...progress, status: 'read_unavailable' }
+      const jobs = ctx.get('jobs')?.list?.(agent.session.id) ?? []
+      if (jobs.some(job => job.owner === agent.session.id && ['running', 'stopping'].includes(job.status))) {
+        return { ...id, ...progress, status: 'background_running' }
+      }
+      return { ...id, ...progress, status: 'ready' }
+    },
+  }
 }
 
 function taskLinks(previous, incoming) {
@@ -90,9 +123,9 @@ async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
 export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial, routing) {
   return jsonTool({
     name: 'workspace_task',
-    description: '按任务 ID 保存或恢复进度。重要迁移和排查可启用 review_required，记录验收标准、卡点与可核对的回执。',
+    description: '按任务 ID 保存或恢复进度。重要任务可启用 review_required。用 required_reads 登记已授权的必读文件，普通 read 的实际结果用于核对。续接时用 bind 绑定当前回合。',
     properties: {
-      action: { type: 'string', enum: ['start', 'read', 'update', ...(routing ? ['assign', 'claim'] : [])] },
+      action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : [])] },
       ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },
       revision: { type: 'integer', minimum: 1, description: '更新时提供上次读到的版本' },
@@ -104,6 +137,11 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       next: { type: 'string', description: '下一项检查或等待条件' },
       review_required: { type: 'boolean', description: '为重要任务启用卡点和验收回执，也可在旧任务上启用' },
       acceptance: { type: 'string', description: '启用时记录原任务的验收标准' },
+      required_reads: {
+        type: 'array', minItems: 1, maxItems: MAX_REQUIRED_READS,
+        items: { type: 'string' },
+        description: '仅在明确需要读取这些文件时登记。填写工作区相对路径；可在 start 或原执行会话首次 update 时设置。',
+      },
       links: {
         type: 'object', additionalProperties: false,
         properties: { candidate_id: { type: 'string' }, trial_id: { type: 'string' } },
@@ -126,6 +164,9 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
     async execute(args, exec) {
       const session = exec.agent?.session
       const { signal } = exec
+      if (args.required_reads !== undefined && !['start', 'update'].includes(args.action)) {
+        throw new Error('required_reads 随 start 或首次 update 登记。')
+      }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const creating = args.action === 'start'
       const id = creating ? randomUUID() : args.task_id
@@ -150,14 +191,39 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         if (record !== prior) await writeWorkspaceTask(ctx, target, record, intent, exec)
         return routing.assignmentReceipt(args.action, record)
       }
+      if (args.action === 'bind') {
+        if (!prior.required_reads || !readCheckOwner(prior, session.id)) {
+          throw new Error('仅已登记必读文件任务的执行会话可以绑定。')
+        }
+        return prior
+      }
       if (args.action !== 'start' && args.action !== 'update') throw new Error('未知的工作区任务操作。')
       if (prior.assignment && (prior.assignment.owner_session !== session.id || !prior.assignment.claimed_at)) {
         throw new Error('已派单任务由指定执行会话领取后更新。')
+      }
+      if (prior.required_reads && !readCheckOwner(prior, session.id)) {
+        throw new Error('由任务的执行会话更新已登记必读文件的任务。')
       }
       text(args.progress, 'progress', 2000)
       text(args.next, 'next', 800)
       const stage = args.stage ?? (creating ? 'in_progress' : prior.stage)
       if (!STAGES.includes(stage)) throw new Error('任务阶段无效。')
+      let readChecks = {}
+      if (prior.required_reads) {
+        if (args.required_reads !== undefined) throw new Error('必读文件已登记。请为不同的文件清单创建新任务。')
+        readChecks = { required_reads: prior.required_reads, read_check_owner: prior.read_check_owner }
+      } else if (args.required_reads !== undefined) {
+        if (!creating && !prior.assignment && prior.updated_by !== session.id) {
+          throw new Error('请由原执行会话为已有任务登记必读文件。')
+        }
+        await requiredReadPaths(ctx, files, args.required_reads)
+        readChecks = { required_reads: args.required_reads, read_check_owner: session.id }
+      }
+      if (stage === 'ready_for_review' && readChecks.required_reads) {
+        const receipts = foldTaskReads(sessionEvents(session)).receipts.get(id)
+        const progress = await readProgress(ctx, files, readChecks, receipts)
+        if (progress.remaining.length > 0) throw new Error('还有必读文件缺少成功读取的工具回执。')
+      }
       const links = taskLinks(prior.links, args.links)
       const linkedTrial = reviewLinkedTrial && links.links?.trial_id
       const needsReview = linkedTrial || prior.review_required === true || args.review_required === true
@@ -180,6 +246,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         ...links,
         updated_at: new Date().toISOString(), rules_version: currentRulesVersion(),
         ...review,
+        ...readChecks,
       }
       await writeWorkspaceTask(ctx, target, record, intent, exec)
       return record

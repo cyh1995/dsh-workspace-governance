@@ -16,7 +16,7 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.0
 ```
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
@@ -73,6 +73,14 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance
 | 已按验收条件完成核对 | `ready_for_review`，以原任务的 `subject` 为范围，写出结果和原始证据。 |
 
 证据引用由工作区内的 `path`、`line` 和单行 `excerpt` 组成。工具核对原文，并将路径、行号和哈希写入回执。任务验收还应确认引用覆盖了原始目标。
+
+### 已登记文件的收尾检查
+
+当用户已授权核对一组明确的工作区文件时，执行会话在 `workspace_task start` 登记 `required_reads`，例如 `["A.txt", "B.txt", "C.txt"]`。已有任务也可以由当前执行会话在首次启用此功能的 `update` 中登记。清单支持 1 至 16 个工作区相对路径。同一任务的清单固定。
+
+登记或领取以后，用 DSH 原生 `read` 读取文件。工作区治理从本会话的工具调用和宿主返回的真实路径核对每一项，失败和缺少路径回执的调用仍留在待检查清单里。已绑定回合的回执可以在本会话复用。继续同一个任务时先查询其当前版本，再用 `workspace_task bind` 绑定本轮。普通的任务状态查询只返回记录。全部必读文件都有成功读取回执后，才可以提交 `ready_for_review`。读取回执只说明工具返回过相应文件内容，具体检查结果仍按原任务验收。
+
+同一 profile 启用 [DSH Turn Recovery v0.2.0](https://github.com/cyh1995/dsh-turn-recovery/tree/v0.2.0) 后，进入收尾时会核对当前任务版本、执行会话和待检查清单。`observe` 记录缺项数量。`continue` 可在同一回合追加一次缺项清单。任务等待、当前 `read` 受本插件审批或会话仍有原生后台作业运行时暂停续跑。
 
 ## 可选的运行回执与试验工具
 

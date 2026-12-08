@@ -1,6 +1,6 @@
 {
   "name": "comfy-workspace-governance",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "Workspace evidence, task handoff and cross-session approval for DeepSeek Harness",
   "scripts": {
