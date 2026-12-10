@@ -51,16 +51,22 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
     workspaceRoot: 'D:/projects/example-workspace'
     crossSessionApproval: true
     taskRouting:
+      # 只有主管另有只读 Git 入口时再把通用 shell 列为执行角色专用。
+      # workerOnlyTools: [pwsh]
       supervisorSession: '<派单会话 ID>'
       routes:
         review: '<接收会话 ID>'
 ```
 
-1. 发起会话先用 `workspace_task start` 登记目标和停点，再用 `assign` 指定角色，并提供当前任务 `revision`。
+1. 主管为已获交办的新任务用 `workspace_task start` 登记目标、停点和 `route`。登记与指定执行人在同一次写入完成，并返回派单参数。已有任务用 `assign` 配合当前 `revision`，并可读取它已有的执行人。
 2. 使用返回的 `dispatch` 参数调用 `session_send`。仅匹配已配置会话、任务版本和排队参数的首次投递，才按固定路由处理。插件在投递前记录尝试的调用 ID。
 3. 指定接收会话用 `read` 核对原任务，再用 `claim` 领取。需确认投递时，沿任务 ID 核对原尝试和领取回执。
 
 多个会话可共用一个 profile。任务版本、指定接收者和审批回执用于约束各自的操作。跨任务的消息和不在固定路由内的操作按其实际工具权限处理。
+
+在启用固定路由的 profile 中，主管可查试验计划、状态和结果。受管试验的 `fetch`、`run` 由执行角色发起，与现有下载和运行审批一起核对。可用 `taskRouting.workerOnlyTools` 把其他执行工具按注册名称限定给执行角色。在宿主拒绝结果中可核对 `SUPERVISOR_EXECUTION_DENIED`。同一 profile 的其他会话继续使用本来就有的权限。
+
+例如，主管用独立的只读 Git 和证据入口时，可以把生产执行工具列在 `workerOnlyTools`。通用 shell 同时承载只读和写入，角色边界应配合宿主的独立能力配置和资源权限。把整个 shell 列入此配置时，主管通过该工具发起的 Git 和诊断命令也会被拦。先在测试 profile 核对主管拒绝、正确角色执行、普通读取与固定派单四条路径。
 
 ## 任务状态与验收
 

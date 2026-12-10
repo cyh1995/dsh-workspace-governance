@@ -126,7 +126,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
     description: '按任务 ID 保存或恢复进度。重要任务可启用 review_required。用 required_reads 登记已授权的必读文件，普通 read 的实际结果用于核对。续接时用 bind 绑定当前回合。',
     properties: {
       action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : [])] },
-      ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'assign 时选择已配置的执行角色' } } : {}),
+      ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'start 或 assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },
       revision: { type: 'integer', minimum: 1, description: '更新时提供上次读到的版本' },
       subject: { type: 'string', description: '新任务的确切对象' },
@@ -247,6 +247,12 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         updated_at: new Date().toISOString(), rules_version: currentRulesVersion(),
         ...review,
         ...readChecks,
+      }
+      if (creating && args.route !== undefined) {
+        if (!routing) throw new Error('当前 profile 未配置固定派单。')
+        const assigned = routing.assignOnStart(record, args.route, exec)
+        await writeWorkspaceTask(ctx, target, assigned, intent, exec)
+        return routing.assignmentReceipt('assign', assigned)
       }
       await writeWorkspaceTask(ctx, target, record, intent, exec)
       return record

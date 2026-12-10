@@ -4,6 +4,7 @@ import { workspaceFiles } from './workspace.mjs'
 const MESSAGE_PREFIX = '接收工作区任务 '
 const MESSAGE = /^接收工作区任务 ([\da-f-]{36})，指令版本 ([1-9][0-9]*)$/u
 const SEND_KEYS = new Set(['session', 'message', 'mode', 'force_insert'])
+const ROUTING_TOOLS = new Set(['workspace_task', 'session_send'])
 
 function sessionId(value) {
   return typeof value === 'string' && /^[\w.-]{1,128}$/u.test(value)
@@ -15,18 +16,49 @@ function revised(record, assignment, caller) {
 }
 
 export function taskRouting(ctx, workspaceRoot, config) {
-  const { supervisorSession, routes } = config ?? {}
+  const { supervisorSession, routes, workerOnlyTools = [] } = config ?? {}
   const entries = routes && typeof routes === 'object' && !Array.isArray(routes) ? Object.entries(routes) : []
   if (!workspaceRoot || !sessionId(supervisorSession) || !entries.length ||
     entries.some(([key, id]) => !/^[a-z][a-z0-9_-]{0,31}$/u.test(key) || !sessionId(id) || id === supervisorSession)) {
     throw new Error('taskRouting 需要 workspaceRoot、主管会话 ID 和指向其他会话 ID 的 routes。')
   }
+  if (!Array.isArray(workerOnlyTools) || workerOnlyTools.some(name =>
+    typeof name !== 'string' || !/^[\w.:-]+$/u.test(name) || ROUTING_TOOLS.has(name))) {
+    throw new Error('workerOnlyTools 必须是工具确切名称，并保留任务登记和固定派单。')
+  }
   const targets = new Map(entries)
+  const workerTools = new Set(workerOnlyTools)
   const live = id => ctx.get('agents')?.get(id)
   const verifiedSession = (agent, id) => Boolean(id && agent?.session?.id === id && live(id) === agent)
 
+  function assignableOwner(agent, route) {
+    if (!verifiedSession(agent, supervisorSession)) throw new Error('固定派单由配置的 Supervisor 会话发起。')
+    const owner = targets.get(route)
+    if (!owner) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
+    return owner
+  }
+
+  function assignment(route, owner, revision) {
+    return { route, owner_session: owner, assigned_by: supervisorSession,
+      task_revision: revision, assigned_at: new Date().toISOString() }
+  }
+
   return {
     keys: [...targets.keys()],
+    executionDenial(exec) {
+      const trialExecution = exec.name === 'workspace_comfy_trial'
+        && ['fetch', 'run'].includes(exec.arguments?.action)
+      if (exec.agent?.session?.id !== supervisorSession || (!trialExecution && !workerTools.has(exec.name))) return
+      return {
+        reason: `此操作由执行角色完成。主管请用 workspace_task start 指定 route，或读取并派发现有任务。候选角色：${[...targets.keys()].join('、')}。`,
+        info: { name: 'WorkspaceTaskRouting', code: 'SUPERVISOR_EXECUTION_DENIED' },
+      }
+    },
+    assignOnStart(record, route, exec) {
+      const owner = assignableOwner(exec.agent, route)
+      if (record.stage !== 'in_progress') throw new Error('待分配任务需处在 in_progress。')
+      return { ...record, assignment: assignment(route, owner, record.revision) }
+    },
     changeAssignment(args, record, exec) {
       const prior = record.assignment
       if (args.action === 'claim') {
@@ -38,18 +70,13 @@ export function taskRouting(ctx, workspaceRoot, config) {
         if (record.stage !== 'in_progress') throw new Error('请先核对任务的当前状态和停点。')
         return revised(record, { ...prior, claimed_at: new Date().toISOString() }, owner)
       }
-      if (!verifiedSession(exec.agent, supervisorSession)) throw new Error('固定派单由配置的 Supervisor 会话发起。')
-      const owner = targets.get(args.route)
-      if (!owner) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
+      const owner = assignableOwner(exec.agent, args.route)
       if (prior) {
         if (prior.route !== args.route || prior.owner_session !== owner) throw new Error('任务已分配，改派按现行交棒规则。')
         return record
       }
       if (record.stage !== 'in_progress') throw new Error('仅可对已确认范围且正待分配的任务首次派单。')
-      return revised(record, {
-        route: args.route, owner_session: owner, assigned_by: supervisorSession,
-        task_revision: record.revision + 1, assigned_at: new Date().toISOString(),
-      }, supervisorSession)
+      return revised(record, assignment(args.route, owner, record.revision + 1), supervisorSession)
     },
     assignmentReceipt(action, record) {
       const assignment = record.assignment

@@ -132,7 +132,7 @@ export function apply(ctx, {
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const policy = () => [
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
-    routing && `固定派单角色：${routing.keys.join('、')}。主管按工作内容选择唯一角色，只有归属不明才问用户。先记录任务，再用 workspace_task assign，使用回执中的 session_send 参数原样排队发送。目标会话先读原任务再 claim。目标暂时不可用时保留待办。已有派单尝试先核对回执。其他消息及受限操作仍按各自许可。`,
+    routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先读原任务再 claim。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')

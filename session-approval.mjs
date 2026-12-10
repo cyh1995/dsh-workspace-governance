@@ -33,6 +33,8 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   }
 
   ctx.on('tools/pre-execute', async (exec, next) => {
+    const roleDenial = taskRouting?.executionDenial(exec)
+    if (roleDenial) return { kind: 'deny', ...roleDenial }
     if (!needsApproval(exec)) return next()
     const decision = await next()
     if (!['allow', 'ask'].includes(decision.kind)) return decision
@@ -122,6 +124,8 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   }
 
   ctx.tools.guard(exec => {
+    const roleDenial = taskRouting?.executionDenial(exec)
+    if (roleDenial) return roleDenial
     if (needsApproval(exec) && !matchesGrant(exec, grants.get(exec))) {
       const { reason, info } = deny(exec, '本次调用没有有效批准，或调用参数和目标已变更。')
       return { reason, info }
@@ -129,6 +133,11 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   })
 
   ctx.on('tools/execute', async (exec, next) => {
+    const roleDenial = taskRouting?.executionDenial(exec)
+    if (roleDenial) {
+      const { reason, info } = roleDenial
+      return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
+    }
     if (!needsApproval(exec)) return next()
     const grant = grants.get(exec)
     grants.delete(exec)

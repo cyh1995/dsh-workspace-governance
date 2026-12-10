@@ -515,6 +515,76 @@ test('a configured picture task routes once without a prompt and only the worker
   assert.equal(reopened.delivered.length, 0)
 })
 
+test('starting an approved Git task with a route persists its owner and prepares one dispatch', async () => {
+  const f = fixture()
+  apply(f.ctx, pictureRouting)
+  const request = {
+    action: 'start', route: 'picture', subject: 'Git commit 1234 · 图片对照', goal: '只核对现有结果',
+    stop: '已存素材与日志', progress: '已核对用户授权', next: '按图片路由交接',
+  }
+  await assert.rejects(f.run('workspace_task', request, { from: 'target' }), /配置的 Supervisor/)
+  assert.equal(f.files.size, 0)
+  const task = await f.run('workspace_task', request)
+  assert.equal(task.revision, 1)
+  assert.equal(task.assignment.task_revision, 1)
+  assert.equal(task.assignment.owner_session, 'target')
+  assert.deepEqual(f.delivered, [])
+  const latest = await f.run('workspace_task', { action: 'read', task_id: task.task_id })
+  assert.equal(latest.assignment.owner_session, 'target')
+  assert.equal(latest.dispatch, undefined)
+
+  const send = f.call('session_send', task.dispatch)
+  assert.equal((await f.pre(send)).kind, 'allow')
+  assert.equal((await f.dispatch(send)).isError, false)
+  assert.equal((await f.dispatch(send)).isError, true)
+  assert.equal(f.delivered.length, 1)
+  assert.equal(f.approvalCalls.length, 0)
+  const dispatched = await f.run('workspace_task', { action: 'read', task_id: task.task_id })
+  const claim = { action: 'claim', task_id: task.task_id, revision: dispatched.revision }
+  await assert.rejects(f.run('workspace_task', claim), /指定执行会话/)
+  assert.ok((await f.run('workspace_task', claim, { from: 'target' })).assignment.claimed_at)
+})
+
+test('a configured worker-only tool cannot execute from the supervisor session', async () => {
+  const f = fixture()
+  apply(f.ctx, { ...pictureRouting, controlledTools: ['pwsh'],
+    taskRouting: { ...pictureRouting.taskRouting, workerOnlyTools: ['pwsh'] } })
+  const denied = f.call('pwsh', { command: 'Write-Output test' })
+  assert.equal((await f.pre(denied)).info.code, 'SUPERVISOR_EXECUTION_DENIED')
+  assert.equal(f.guard(denied).info.code, 'SUPERVISOR_EXECUTION_DENIED')
+  let writes = 0
+  const execute = async () => { writes++; return { isError: false } }
+  assert.equal((await f.dispatchTo(denied, execute)).isError, true)
+  assert.equal(writes, 0)
+  assert.equal(f.approvalCalls.length, 0)
+
+  const reader = f.call('read', { path: 'handoff.md' })
+  assert.equal((await f.pre(reader)).kind, 'allow')
+  assert.equal(f.guard(reader), undefined)
+  const worker = f.call('pwsh', denied.arguments, { from: 'target' })
+  assert.equal((await f.pre(worker)).kind, 'allow')
+  assert.equal(f.guard(worker), undefined)
+  assert.equal((await f.dispatchTo(worker, execute)).isError, false)
+  assert.equal(writes, 1)
+  assert.equal(f.approvalCalls.length, 1)
+})
+
+test('supervisor cannot bypass routing with a new unassigned managed trial', async () => {
+  const f = fixture()
+  apply(f.ctx, { ...pictureRouting, comfyTrialPython: 'python' })
+  for (const action of ['fetch', 'run']) {
+    const exec = f.call('workspace_comfy_trial', { action, task_id: projectTask })
+    assert.equal((await f.pre(exec)).info.code, 'SUPERVISOR_EXECUTION_DENIED')
+    assert.equal(f.guard(exec).info.code, 'SUPERVISOR_EXECUTION_DENIED')
+  }
+  for (const action of ['preview', 'status', 'collect']) {
+    const exec = f.call('workspace_comfy_trial', { action, task_id: projectTask })
+    assert.equal((await f.pre(exec)).kind, 'allow')
+    assert.equal(f.guard(exec), undefined)
+  }
+  assert.equal(f.approvalCalls.length, 0)
+})
+
 test('wrong targets or dispatch parameters are refused and ordinary messages still ask', async () => {
   const f = fixture({ decision: 'rejected' })
   apply(f.ctx, pictureRouting)
