@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path'
+import { githubTaskQueue } from './github-task-queue.mjs'
 import { comfyTrialTool } from './comfy-trial.mjs'
 import { teamTool } from './team.mjs'
 import { h3ReceiptTool } from './h3-receipt.mjs'
@@ -98,7 +99,7 @@ function evidenceTool(ctx, workspaceRoot) {
 
 export function apply(ctx, {
   mode = 'prompt', crossSessionApproval = false, teamApproval = false,
-  controlledTools = [], workspaceRoot, comfyTrialPython, taskRouting,
+  controlledTools = [], workspaceRoot, comfyTrialPython, taskRouting, githubQueue,
 } = {}) {
   if (!['verify', 'prompt'].includes(mode)) throw new Error('mode 必须为 verify 或 prompt')
   if (typeof crossSessionApproval !== 'boolean' || typeof teamApproval !== 'boolean') {
@@ -116,12 +117,17 @@ export function apply(ctx, {
   if (taskRouting !== undefined && (mode !== 'prompt' || !crossSessionApproval)) {
     throw new Error('固定派单需要 prompt 模式及 crossSessionApproval。')
   }
+  if (githubQueue !== undefined && mode !== 'prompt') {
+    throw new Error('GitHub 工作单队列使用 prompt profile。')
+  }
+  const currentRulesVersion = liveRulesVersion(workspaceRoot)
+  const queue = githubQueue === undefined ? undefined : githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, githubQueue)
   const routing = taskRouting === undefined ? undefined : createTaskRouting(ctx, workspaceRoot, taskRouting)
   const trial = mode === 'prompt' && comfyTrialPython !== undefined
-    ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython) : undefined
-  if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial)) {
+    ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython, queue?.validateExecution) : undefined
+  if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial || queue)) {
     installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools,
-      trialApproval: trial?.approvalDetails, taskRouting: routing })
+      trialApproval: trial?.approvalDetails, taskRouting: routing, queueDenial: queue?.executionDenial })
   }
   if (mode === 'verify') {
     ctx.tools.guard(exec => READ_ONLY.has(exec.name) ? undefined : {
@@ -129,9 +135,9 @@ export function apply(ctx, {
       info: { name: 'WorkspaceVerifyOnly', code: 'VERIFY_ONLY_DENIED' },
     })
   }
-  const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const policy = () => [
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
+    queue && 'GitHub 工作单以原卡和 workspace_issue_queue 的领取、恢复、验收回执为准。定时触发时先 list，优先 resume 同一任务。仅从已配置的路线领取已授权版本。领取后用 workspace_task 更新，适用时按现行审批运行、下载或发送。僵住时查原任务和作业号。',
     routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先读原任务再 claim。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
@@ -148,10 +154,12 @@ export function apply(ctx, {
     if (workspaceRoot) ctx.provide?.('workspaceTaskRecovery', taskRecoveryService(ctx, workspaceRoot, controlledTools))
     ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing))
     ctx.tools.register(teamTool(ctx, workspaceRoot))
+    if (queue) ctx.tools.register(queue.tool)
     if (trial) ctx.tools.register(trial.tool)
   }
   ctx.logger.info(`comfy-workspace-governance: active (${mode})`)
   if (mode === 'prompt' && teamApproval) ctx.logger.info('comfy-workspace-governance: Team approval enabled')
+  if (queue) ctx.logger.info('comfy-workspace-governance: GitHub work queue enabled')
   if (trial) ctx.logger.info('comfy-workspace-governance: managed trial tools enabled')
   if (mode === 'prompt' && crossSessionApproval) {
     ctx.logger.info('comfy-workspace-governance: cross-session approval enabled')

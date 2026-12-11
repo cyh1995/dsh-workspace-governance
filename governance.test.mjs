@@ -943,3 +943,187 @@ test('a managed task binds to the assigned session only after it claims', async 
   target.read('/workspace/A.txt')
   assert.equal((await target.recovery()).completed, 1)
 })
+
+function queueFixture(t, options = {}) {
+  const TOKEN_ENV = 'DSH_TEST_GITHUB_QUEUE'
+  const originalToken = process.env[TOKEN_ENV]
+  process.env[TOKEN_ENV] = 'fixture-read-write-token'
+  t.after(() => {
+    if (originalToken === undefined) delete process.env[TOKEN_ENV]
+    else process.env[TOKEN_ENV] = originalToken
+  })
+  const f = fixture(options)
+  f.agents.set('peer', { id: 'peer', session: { id: 'peer', cwd: '/workspace' } })
+  const config = {
+    repository: 'owner/workspace', tokenEnv: TOKEN_ENV, approverIds: [101],
+    supervisorSession: 'source', routes: { picture: ['target', 'peer'], video: 'video' },
+    writeBack: options.writeBack ?? true,
+  }
+  const auth = { id: 101, login: 'reviewer' }
+  const service = { id: 202, login: 'queue-service' }
+  const issue = { number: 51, state: 'open', title: 'Read one fixture', labels: [{ name: 'dsh:queue' }, { name: 'keep-me' }],
+    body: '### 线路\n\npicture\n\n### 目标\nRead fixture.md\n### 停止条件\nAfter one read\n### 验收标准\nCite the exact line' }
+  const fixtureTime = '2026-12-11T00:00:00Z'
+  const comments = []
+  const api = { viewer: service, offline: false, lost: '', posts: 0, labels: [] }
+  function addComment(body, user = auth) {
+    const id = comments.length + 1
+    const comment = { id, user, body, created_at: fixtureTime, updated_at: fixtureTime,
+      html_url: `https://github.com/owner/workspace/issues/51#issuecomment-${id}` }
+    comments.push(comment)
+    return comment
+  }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer fixture-read-write-token')
+    assert.equal(init.redirect, 'error')
+    if (api.offline) throw new Error('fixture offline')
+    const u = new URL(url)
+    assert.equal(u.origin, 'https://api.github.com')
+    const m = init.method
+    if (u.pathname === '/user' && m === 'GET') return Response.json(api.viewer)
+    assert.match(u.pathname, /^\/repos\/owner\/workspace\/issues(?:\/51(?:\/(?:comments|labels).*)?)?$/u)
+    if (u.pathname.endsWith('/comments') && m === 'GET') return Response.json(comments)
+    if (u.pathname.endsWith('/comments') && m === 'POST') {
+      api.posts++
+      if (api.lost === 'before') throw new Error('lost before answer')
+      const comment = addComment(JSON.parse(init.body).body, service)
+      if (api.lost === 'after') throw new Error('lost after answer')
+      return Response.json(comment)
+    }
+    if (u.pathname.endsWith('/labels') && m === 'POST') {
+      for (const name of JSON.parse(init.body).labels) issue.labels.push({ name })
+      api.labels.push('added')
+      return Response.json(issue.labels)
+    }
+    if (m === 'DELETE') {
+      const name = decodeURIComponent(u.pathname.split('/').at(-1))
+      issue.labels = issue.labels.filter(label => label.name !== name)
+      api.labels.push('removed')
+      return new Response(null, { status: 204 })
+    }
+    if (u.pathname.endsWith('/issues')) {
+      assert.equal(u.searchParams.get('labels'), 'dsh:queue')
+      return Response.json([issue, { ...issue, number: 52, pull_request: {} }])
+    }
+    return Response.json(issue)
+  })
+  apply(f.ctx, { githubQueue: config, ...(options.comfyTrialPython ? { comfyTrialPython: options.comfyTrialPython } : {}) })
+  const run = (action, from = 'target', args = {}) => f.run('workspace_issue_queue', { action, issue: 51, ...args }, { from })
+  async function authorize(user = auth) {
+    const preview = await run('preview', 'source')
+    return addComment(preview.ready_command, user)
+  }
+  async function prepareReview(criterion_result = 'met') {
+    await authorize()
+    const { task } = await run('claim')
+    f.put('fixture.md', { verified: true })
+    const scope = task.subject
+    return f.run('workspace_task', { action: 'update', task_id: task.task_id, revision: task.revision,
+      stage: 'ready_for_review', progress: 'Read fixture', next: 'Review fixture',
+      checkpoint: { scope, observation: 'Fixture read', continuation: 'criterion_checked', criterion_result,
+        evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] },
+    }, { from: 'target' })
+  }
+  return { ...f, config, issue, api, comments, run, addComment, authorize, prepareReview }
+}
+
+test('GitHub queue elects one claimant, persists ownership and resumes without a supervisor message', async t => {
+  const q = queueFixture(t)
+  assert.deepEqual((await q.run('list')).items.map(item => item.issue), [51])
+  await q.authorize()
+  await assert.rejects(q.run('claim', 'source'), /当前执行会话/)
+  const supervisorRun = await q.pre(q.call('workspace_comfy_trial', { action: 'run' }))
+  assert.equal(supervisorRun.info.code, 'SUPERVISOR_EXECUTION_DENIED')
+  const claims = await Promise.allSettled([q.run('claim'), q.run('claim', 'peer')])
+  const winner = claims.find(claim => claim.status === 'fulfilled').value.task
+  assert.equal(claims.filter(claim => claim.status === 'fulfilled').length, 1)
+  assert.equal(q.files.size, 1)
+  assert.equal(q.delivered.length, 0)
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('resume', winner.assignment.owner_session)).task.task_id, winner.task_id)
+  assert.equal((await q.run('claim', winner.assignment.owner_session)).status, 'already_claimed')
+  assert.equal((await q.run('list', 'source')).items[0].owner_session, winner.assignment.owner_session)
+})
+
+test('claim requires a trusted immutable GitHub scope and pause prevents new managed work', async t => {
+  const q = queueFixture(t, { comfyTrialPython: 'python' })
+  await q.authorize({ id: 404, login: 'untrusted' })
+  await assert.rejects(q.run('claim'), /未授权/)
+  const approval = await q.authorize()
+  approval.updated_at = '2026-12-11T00:00:01Z'
+  await assert.rejects(q.run('claim'), /未授权/)
+  await q.authorize()
+  q.issue.body += '\nAdditional output'
+  await assert.rejects(q.run('claim'), /未授权/)
+  await q.authorize()
+  const { task } = await q.run('claim')
+  q.addComment('/dsh pause')
+  assert.equal((await q.run('resume')).approval, 'paused')
+  const queue = await import('./github-task-queue.mjs')
+  const ingress = queue.githubTaskQueue(q.ctx, workspaceRoot, () => 'test', q.config)
+  await assert.rejects(ingress.validateExecution(task, q.call('workspace_comfy_trial', {}, { from: 'target' })), /已暂停/)
+  q.api.offline = true
+  const resume = await q.run('resume')
+  assert.equal(resume.approval, 'unavailable')
+  assert.equal(resume.task.task_id, task.task_id)
+})
+
+test('queue service token cannot be an approval principal', async t => {
+  const q = queueFixture(t)
+  q.api.viewer = { id: 101, login: 'reviewer' }
+  await assert.rejects(q.run('preview', 'source'), /独立账号/)
+})
+
+test('acceptance is independent, rechecks evidence hashes and makes the local revision terminal', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview('not_met')
+  const args = { revision: record.revision, note: 'The negative result answers this experiment.' }
+  await assert.rejects(q.run('accept', 'target', args), /独立主管/)
+  q.put('fixture.md', { verified: false })
+  await assert.rejects(q.run('accept', 'source', args), /证据发生变化/)
+  q.put('fixture.md', { verified: true })
+  const accepted = await q.run('accept', 'source', args)
+  assert.equal(accepted.task.stage, 'accepted')
+  assert.equal(accepted.task.checkpoint.criterion_result, 'not_met')
+  assert.equal((await q.run('resume')).task.github.plan_revision, record.github.plan_revision)
+  await assert.rejects(q.run('return', 'source', { ...args, revision: accepted.task.revision }), /已提交验收/)
+})
+
+test('GitHub publish reconciles an ambiguous network response with one receipt and preserves unrelated labels', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview()
+  q.issue.labels.push({ name: 'dsh:working' })
+  const args = { revision: record.revision, note: 'Review with @reviewer.' }
+  q.api.lost = 'after'
+  await assert.rejects(q.run('publish', 'target', args), /lost after answer/)
+  assert.equal(q.api.posts, 1)
+  assert.equal((await q.run('resume')).task.github_publication.pending, true)
+  q.api.lost = ''
+  assert.equal((await q.run('publish', 'target', args)).status, 'published')
+  assert.equal((await q.run('publish', 'target', args)).status, 'published')
+  assert.equal(q.api.posts, 1)
+  assert.deepEqual(q.issue.labels.map(label => label.name).sort(), ['dsh:queue', 'dsh:review', 'keep-me'])
+  assert.match(q.comments.at(-1).body, /＠reviewer/)
+})
+
+test('an unobserved ambiguous publication is not retried automatically', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview()
+  q.api.lost = 'before'
+  await assert.rejects(q.run('publish', 'target', { revision: record.revision }), /lost before answer/)
+  q.api.lost = ''
+  assert.equal((await q.run('publish', 'target', { revision: record.revision })).status, 'publish_unknown')
+  assert.equal(q.api.posts, 1)
+})
+
+test('write-back is opt-in and return issues a new local version to the original claimant', async t => {
+  const q = queueFixture(t, { writeBack: false })
+  const record = await q.prepareReview()
+  await assert.rejects(q.run('publish', 'target', { revision: record.revision }), /未启用/)
+  const returned = await q.run('return', 'source', { revision: record.revision, note: 'Need raw receipt.' })
+  assert.equal(returned.task.revision, record.revision + 1)
+  assert.equal(returned.task.assignment.owner_session, 'target')
+  assert.equal(returned.task.stage, 'in_progress')
+  assert.equal(returned.task.checkpoint, undefined)
+  assert.equal(q.api.posts, 0)
+})

@@ -12,7 +12,7 @@ const RECORD_LIMIT = 16 * 1024
 const TASK_DIRECTORY = 'runtime/dsh-governance/tasks'
 export const TRIAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/u
 
-async function taskPath(ctx, files, id, signal) {
+export async function workspaceTaskPath(ctx, files, id, signal) {
   if (typeof id !== 'string' || !TASK_ID.test(id)) throw new Error('请提供用户指定或交接的任务 ID。')
   const path = `${TASK_DIRECTORY}/${id}.json`
   const entries = await Promise.all(['runtime', 'runtime/dsh-governance', TASK_DIRECTORY, path]
@@ -21,9 +21,10 @@ async function taskPath(ctx, files, id, signal) {
   return files.target(path)
 }
 
-export async function readWorkspaceTask(ctx, files, id, signal) {
-  const target = await taskPath(ctx, files, id, signal)
+export async function readWorkspaceTask(ctx, files, id, signal, { optional = false } = {}) {
+  const target = await workspaceTaskPath(ctx, files, id, signal)
   const stat = await ctx.fs.stat(target, signal)
+  if (!stat && optional) return undefined
   if (stat?.type !== 'file' || stat.size > RECORD_LIMIT) throw new Error('任务记录不存在或大小异常。')
   const bytes = await ctx.fs.readBytes(target, signal, RECORD_LIMIT)
   const record = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
@@ -174,7 +175,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       let prior
       let intent = { kind: 'createIfAbsent' }
       if (creating) {
-        target = await taskPath(ctx, files, id, signal)
+        target = await workspaceTaskPath(ctx, files, id, signal)
         for (const key of ['subject', 'goal', 'stop']) text(args[key], key, 600)
         prior = { task_id: id, revision: 0, subject: args.subject, goal: args.goal, stop: args.stop }
       } else {
@@ -186,6 +187,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         intent = { kind: 'replaceIfVersion', version: existing.stat.version }
       }
       if (args.action === 'assign' || args.action === 'claim') {
+        if (prior.github) throw new Error('GitHub 工作单使用 workspace_issue_queue 领取。')
         if (!routing) throw new Error('当前 profile 未配置固定派单。')
         const record = routing.changeAssignment(args, prior, exec)
         if (record !== prior) await writeWorkspaceTask(ctx, target, record, intent, exec)
@@ -198,6 +200,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         return prior
       }
       if (args.action !== 'start' && args.action !== 'update') throw new Error('未知的工作区任务操作。')
+      if (prior.stage === 'accepted') throw new Error('此工作单已验收。后续工作请独立登记。')
       if (prior.assignment && (prior.assignment.owner_session !== session.id || !prior.assignment.claimed_at)) {
         throw new Error('已派单任务由指定执行会话领取后更新。')
       }
@@ -241,6 +244,8 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       }
       const record = {
         ...(prior.assignment ? { assignment: prior.assignment } : {}),
+        ...(prior.github ? { github: prior.github,
+          github_review: prior.github_review, github_publication: prior.github_publication } : {}),
         task_id: id, revision: prior.revision + 1, subject: prior.subject, goal: prior.goal, stop: prior.stop,
         stage, progress: args.progress, next: args.next, updated_by: session.id,
         ...links,

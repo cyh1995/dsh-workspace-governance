@@ -1,8 +1,8 @@
 {
   "name": "comfy-workspace-governance",
-  "version": "0.4.0",
+  "version": "0.5.0-issue-queue.1",
   "private": true,
-  "description": "Workspace evidence, task handoff and cross-session approval for DeepSeek Harness",
+  "description": "Workspace evidence, GitHub work queue and cross-session approval for DeepSeek Harness",
   "scripts": {
     "test": "node --test index.test.mjs governance.test.mjs"
   },

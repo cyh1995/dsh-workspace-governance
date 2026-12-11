@@ -1,0 +1,321 @@
+import { createHash } from 'node:crypto'
+import { githubIssues, GitHubIssueError } from './github-issues.mjs'
+import { readWorkspaceTask, workspaceTaskPath, writeWorkspaceTask } from './tasks.mjs'
+import { jsonTool, text, workspaceFiles } from './workspace.mjs'
+
+const READY = /^\/dsh ready (sha256:[a-f0-9]{64})$/u
+const PAUSE = '/dsh pause'
+const ROUTE = /^[a-z][a-z0-9_-]{0,31}$/u
+const SESSION = /^[\w.-]{1,128}$/u
+const LABEL = /^[a-z0-9][a-z0-9:_-]{0,45}$/u
+const FIELDS = new Map([['线路', 'route'], ['目标', 'goal'], ['停止条件', 'stop'], ['验收标准', 'acceptance']])
+const STATUSES = {
+  in_progress: 'dsh:working', waiting: 'dsh:blocked', blocked: 'dsh:blocked',
+  handoff: 'dsh:blocked', ready_for_review: 'dsh:review', accepted: 'dsh:done',
+}
+const STATUS_LABELS = [...new Set(Object.values(STATUSES))]
+const ACTIONS = ['list', 'preview', 'claim', 'resume', 'publish', 'accept', 'return']
+
+const sha = value => createHash('sha256').update(value).digest('hex')
+
+function taskId(repository, number) {
+  const hex = sha(`${repository}#${number}`).slice(0, 32)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function labelNames(issue) {
+  return (issue.labels ?? []).map(label => label.name)
+}
+
+function planFromIssue(repository, issue, routes) {
+  text(issue.title, 'Issue 标题', 256)
+  text(issue.body, 'Issue 正文', 12_000)
+  const values = {}
+  let section
+  for (const line of issue.body.split(/\r?\n/u)) {
+    const header = /^#{2,3} (.+?)\s*$/u.exec(line)
+    if (header) {
+      section = FIELDS.get(header[1])
+      if (!section) continue
+      if (Object.hasOwn(values, section)) throw new Error('工作单存在重复的必填标题。')
+      values[section] = ''
+    } else if (section) values[section] += `${line}\n`
+  }
+  for (const key of FIELDS.values()) {
+    values[key] = values[key]?.trim()
+    text(values[key], key, key === 'route' ? 32 : 600)
+  }
+  if (!routes.has(values.route)) throw new Error('工作单线路未配置。')
+  const digest = `sha256:${sha(JSON.stringify([repository, issue.number, issue.title, issue.body]))}`
+  return { ...values, revision: digest, issue_number: issue.number,
+    title: issue.title, url: `https://github.com/${repository}/issues/${issue.number}` }
+}
+
+function latestApproval(comments, approvers, plan) {
+  const directive = comments.reduce((latest, comment) => {
+    const body = comment.body?.trim()
+    if (!approvers.has(comment.user?.id) || !(READY.test(body) || body === PAUSE)) return latest
+    return !latest || comment.id > latest.id ? comment : latest
+  }, undefined)
+  if (directive?.body?.trim() === PAUSE) return { state: 'paused' }
+  if (directive && directive.updated_at === directive.created_at &&
+      READY.exec(directive.body.trim())?.[1] === plan.revision) {
+    return { state: 'ready', comment_id: directive.id, actor: directive.user.login }
+  }
+  return { state: directive ? 'changed' : 'awaiting_approval' }
+}
+
+function samePlan(record, plan) {
+  return record.github?.plan_revision === plan.revision
+}
+
+function safeNote(value) {
+  return value.replace(/@/gu, '＠').replace(/[<>`]/gu, ' ').replace(/[\u0000-\u0008\u000b-\u001f]/gu, ' ')
+}
+
+export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config) {
+  const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
+    approverIds, supervisorSession, routes: configured, writeBack = false, workerOnlyTools = [] } = config ?? {}
+  const routes = new Map(Object.entries(configured ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
+  if (!workspaceRoot || typeof remote !== 'string' || !/^[a-z\d][\w-]{0,38}\/[\w.-]{1,100}$/iu.test(remote ?? '') ||
+      ['.', '..'].includes(remote?.split('/')[1]) || !/^DSH_[A-Z\d_]{1,75}$/u.test(tokenEnv) ||
+      !LABEL.test(issueLabel) || STATUS_LABELS.includes(issueLabel) ||
+      typeof supervisorSession !== 'string' || !SESSION.test(supervisorSession) ||
+      !configured || typeof configured !== 'object' || Array.isArray(configured) ||
+      typeof writeBack !== 'boolean' || !Array.isArray(workerOnlyTools) ||
+      workerOnlyTools.some(name => typeof name !== 'string' || !/^[\w.:-]+$/u.test(name) ||
+        ['workspace_task', 'workspace_issue_queue', 'workspace_comfy_trial'].includes(name)) || !Array.isArray(approverIds) || !approverIds.length ||
+      approverIds.some(id => !Number.isSafeInteger(id) || id < 1) || !routes.size ||
+      [...routes].some(([name, ids]) => !ROUTE.test(name) || !ids.length ||
+        ids.some(id => typeof id !== 'string' || !SESSION.test(id) || id === supervisorSession))) {
+    throw new Error('githubQueue 需要仓库、任务标签、可信审批人数字 ID、主管会话和执行路线。')
+  }
+  const repository = remote.toLowerCase()
+  const approvers = new Set(approverIds)
+  const client = githubIssues(repository, tokenEnv)
+  const activePublications = new Set()
+  const workers = new Set([...routes.values()].flat())
+  const restricted = new Set(workerOnlyTools)
+  function caller(exec) {
+    const id = exec.agent?.session?.id
+    if (!(id === supervisorSession || workers.has(id)) || ctx.get('agents')?.get(id) !== exec.agent) {
+      throw new Error('仅已配置并在线的主管或执行会话可访问项目工作单。')
+    }
+    return id
+  }
+  function onRoute(id, route) {
+    return routes.get(route)?.includes(id) === true
+  }
+  async function existing(files, number, signal) {
+    return readWorkspaceTask(ctx, files, taskId(repository, number), signal, { optional: true })
+  }
+  async function inspect(number, signal) {
+    const [issue, actor] = await Promise.all([client.issue(number, signal), client.viewer(signal)])
+    if (!Number.isSafeInteger(actor?.id) || approvers.has(actor.id)) {
+      throw new Error('GitHub 连接需要使用独立账号，凭据所属账号不能是工作单审批人。')
+    }
+    if (issue.number !== number || issue.pull_request || !labelNames(issue).includes(issueLabel)) {
+      throw new Error(`工作单需要属于 ${repository} 并带 ${issueLabel} 标签。`)
+    }
+    const plan = planFromIssue(repository, issue, routes)
+    const comments = await client.comments(number, signal)
+    const approval = issue.state === 'open' ? latestApproval(comments, approvers, plan) : { state: 'closed' }
+    return { issue, plan, approval, comments, actor }
+  }
+  function requireReady(record, snapshot) {
+    if (snapshot.approval.state !== 'ready' || (record && (!samePlan(record, snapshot.plan) || record.assignment.route !== snapshot.plan.route))) {
+      throw new Error('工作单未授权、已暂停关闭或范围已变。核对 GitHub 原卡，保留原执行回执。')
+    }
+  }
+  function selfOrReviewer(id, record) {
+    if (id !== supervisorSession && (record.assignment.owner_session !== id || !onRoute(id, record.assignment.route))) {
+      throw new Error('仅领取人或主管可处理本工作单回执。')
+    }
+  }
+  async function validateExecution(record, exec) {
+    if (!record.github) return
+    const id = caller(exec)
+    if (record.github.repository !== repository || record.assignment.owner_session !== id ||
+        !onRoute(id, record.assignment.route) || record.stage !== 'in_progress') {
+      throw new Error('当前会话、工作区仓库或工作单阶段不允许提交受管试验。')
+    }
+    requireReady(record, await inspect(record.github.issue_number, exec.signal))
+  }
+  async function claim(files, id, exec, snapshot) {
+    const { plan, approval } = snapshot
+    const number = plan.issue_number
+    if (!onRoute(id, plan.route)) throw new Error('当前执行会话不负责此线路。')
+    requireReady(undefined, snapshot)
+    const found = await existing(files, number, exec.signal)
+    if (found) {
+      requireReady(found.record, snapshot)
+      if (found.record.assignment.owner_session !== id) throw new Error('另一个执行会话已领取。')
+      return { status: 'already_claimed', task: found.record }
+    }
+    const task_id = taskId(repository, number)
+    const now = new Date().toISOString()
+    const record = {
+      task_id, revision: 1, subject: `GitHub #${number} ${plan.title}`, goal: plan.goal, stop: plan.stop,
+      stage: 'in_progress', progress: '工作单已领取。', next: '核对原卡、工作区规则及当前停点。',
+      acceptance: plan.acceptance, review_required: true, rules_version: currentRulesVersion(),
+      updated_at: now, updated_by: id,
+      assignment: { route: plan.route, owner_session: id, task_revision: 1, claimed_at: now },
+      github: { repository, issue_number: number, url: plan.url, plan_revision: plan.revision,
+        approval_comment_id: approval.comment_id, approved_by: approval.actor },
+    }
+    const target = await workspaceTaskPath(ctx, files, task_id, exec.signal)
+    await writeWorkspaceTask(ctx, target, record, { kind: 'createIfAbsent' }, exec)
+    return { status: 'claimed', task: record }
+  }
+  async function review(found, files, snapshot, id, exec, args) {
+    const { record, target, stat } = found
+    if (id !== supervisorSession || record.assignment.owner_session === id || record.stage !== 'ready_for_review') {
+      throw new Error('独立主管会话可以验收或打回已提交验收的工作单。')
+    }
+    requireReady(record, snapshot)
+    text(args.note, '验收备注', 800)
+    if (args.action === 'accept') {
+      const evidence = record.checkpoint?.evidence
+      if (!evidence?.length) throw new Error('任务缺少可回查的验收证据。')
+      for (const entry of evidence) {
+        if ((await files.read(entry.path)).sha256 !== entry.sha256) throw new Error(`验收证据发生变化：${entry.path}`)
+      }
+    }
+    const accepted = args.action === 'accept'
+    const next = { ...record, revision: record.revision + 1, stage: accepted ? 'accepted' : 'in_progress',
+      next: accepted ? '已验收。' : args.note, updated_at: new Date().toISOString(), updated_by: id,
+      github_review: { accepted, by: id, note: args.note, reviewed_revision: record.revision } }
+    if (!accepted) {
+      delete next.checkpoint
+      delete next.trial_execution
+    }
+    await writeWorkspaceTask(ctx, target, next, { kind: 'replaceIfVersion', version: stat.version }, exec)
+    return { status: accepted ? 'accepted' : 'returned', task: next }
+  }
+  async function publish(found, files, snapshot, exec, note) {
+    if (!writeBack) throw new Error('当前试点未启用 GitHub 状态写回。')
+    const { record, target, stat } = found
+    requireReady(record, snapshot)
+    const number = record.github.issue_number
+    if (activePublications.has(number)) throw new Error('该工作单正在写回。稍后用相同版本核对。')
+    if (note !== undefined) text(note, '公开回执备注', 800)
+    activePublications.add(number)
+    try {
+      const { actor } = snapshot
+      const previous = record.github_publication
+      const markerFor = version => `<!-- dsh-workspace:${record.task_id}:${version} -->`
+      const matching = version => snapshot.comments.find(comment =>
+        comment.user?.id === actor.id && comment.body?.startsWith(`${markerFor(version)}\n`))
+      if (previous?.pending && !matching(previous.revision)) {
+        return { status: 'publish_unknown', revision: previous.revision, issue: record.github.url }
+      }
+      let comment = matching(record.revision)
+      const desired = STATUSES[record.stage]
+      if (!comment) {
+        const body = [markerFor(record.revision), `DSH 工作单进度 · ${desired}`, '',
+          `执行记录 ${record.task_id} · 本地版本 ${record.revision} · 线路 ${record.assignment.route}`,
+          record.links?.trial_id && `试验 ${record.links.trial_id}`,
+          record.trial_execution?.prompt_id && `运行 ${record.trial_execution.prompt_id}`,
+          record.checkpoint?.continuation && `停点 ${record.checkpoint.continuation}`,
+          record.checkpoint?.criterion_result && `验收项 ${record.checkpoint.criterion_result}`,
+          ...((record.checkpoint?.evidence ?? []).map(entry => `证据 ${safeNote(entry.path)} 行 ${entry.line} · ${entry.sha256}`)),
+          note && safeNote(note)].filter(Boolean).join('\n')
+        await writeWorkspaceTask(ctx, target, { ...record,
+          github_publication: { revision: record.revision, pending: true } },
+        { kind: 'replaceIfVersion', version: stat.version }, exec)
+        try {
+          comment = await client.comment(number, body, exec.signal)
+        } catch (error) {
+          if (error instanceof GitHubIssueError && [400, 401, 403, 404, 409, 422, 429].includes(error.status)) {
+            const latest = await existing(files, number, exec.signal)
+            await writeWorkspaceTask(ctx, target, { ...latest.record,
+              github_publication: { revision: record.revision, pending: false } },
+            { kind: 'replaceIfVersion', version: latest.stat.version }, exec)
+          }
+          throw error
+        }
+        if (comment.user?.id !== actor.id || !comment.body?.startsWith(`${markerFor(record.revision)}\n`)) {
+          throw new Error('GitHub 回执未匹配本次写入。按原工作单核对，保留本地待确认记录。')
+        }
+      }
+      const latest = await existing(files, number, exec.signal)
+      if (latest.record.revision !== record.revision) {
+        return { status: 'revision_advanced', revision: latest.record.revision, comment: comment.html_url }
+      }
+      await client.syncLabel(number, STATUS_LABELS, desired, labelNames(snapshot.issue), exec.signal)
+      await writeWorkspaceTask(ctx, target, { ...latest.record,
+        github_publication: { revision: record.revision, pending: false, comment_id: comment.id } },
+      { kind: 'replaceIfVersion', version: latest.stat.version }, exec)
+      return { status: 'published', issue: record.github.url, comment: comment.html_url, revision: record.revision }
+    } finally {
+      activePublications.delete(number)
+    }
+  }
+  const tool = jsonTool({
+    name: 'workspace_issue_queue',
+    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，或由主管验收。publish 将确切版本的回执写回已配置仓库。',
+    properties: {
+      action: { type: 'string', enum: ACTIONS },
+      issue: { type: 'integer', minimum: 1 },
+      revision: { type: 'integer', minimum: 1, description: 'publish、accept、return 使用最近一次原任务回执版本' },
+      note: { type: 'string', description: '验收备注，或明确可以公开到本仓库的简短进展。' },
+    },
+    required: ['action'],
+    async execute(args, exec) {
+      const id = caller(exec)
+      const files = await workspaceFiles(ctx, workspaceRoot, exec)
+      const { signal } = exec
+      if (args.action === 'list') {
+        const issues = await client.issues(issueLabel, signal)
+        const items = []
+        for (const issue of issues) {
+          if (issue.pull_request) continue
+          let route
+          try { route = planFromIssue(repository, issue, routes).route } catch (error) {
+            if (id === supervisorSession) items.push({ issue: issue.number, title: issue.title,
+              stage: 'invalid_plan', detail: error.message })
+            continue
+          }
+          if (id !== supervisorSession && !onRoute(id, route)) continue
+          const record = (await existing(files, issue.number, signal))?.record
+          items.push({ issue: issue.number, title: issue.title, route,
+            stage: record?.stage ?? 'candidate', revision: record?.revision,
+            owner_session: record?.assignment.owner_session, task_id: record?.task_id,
+            published_revision: record?.github_publication?.pending ? undefined : record?.github_publication?.revision })
+        }
+        return { items }
+      }
+      const number = args.issue
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('请选择确切的 GitHub Issue 编号。')
+      if (args.action === 'resume') {
+        const found = await existing(files, number, signal)
+        if (!found) throw new Error('当前宿主上尚无该工作单的领取记录。')
+        selfOrReviewer(id, found.record)
+        const snapshot = await inspect(number, signal).catch(() => null)
+        const approval = !snapshot ? 'unavailable' :
+          (samePlan(found.record, snapshot.plan) ? snapshot.approval.state : 'changed')
+        return { status: 'found', approval, task: found.record }
+      }
+      const snapshot = await inspect(number, signal)
+      if (id !== supervisorSession && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
+      if (args.action === 'preview') return { ...snapshot.plan, approval: snapshot.approval,
+        ready_command: `/dsh ready ${snapshot.plan.revision}` }
+      if (args.action === 'claim') return claim(files, id, exec, snapshot)
+      const found = await existing(files, number, signal)
+      if (!found || found.record.revision !== args.revision) {
+        throw new Error('工作单未领取或版本已变化。先 resume 核对当前记录。')
+      }
+      selfOrReviewer(id, found.record)
+      if (args.action === 'publish') return publish(found, files, snapshot, exec, args.note)
+      if (args.action === 'accept' || args.action === 'return') return review(found, files, snapshot, id, exec, args)
+      throw new Error('未知的工作单队列操作。')
+    },
+  })
+  function executionDenial(exec) {
+    const effect = exec.name === 'workspace_comfy_trial' && ['fetch', 'run'].includes(exec.arguments?.action)
+    if (exec.agent?.session?.id !== supervisorSession || !effect && !restricted.has(exec.name)) return
+    return { reason: '主管可以核对、审查和验收。由对应执行会话领取并运行。',
+      info: { name: 'WorkspaceTaskRouting', code: 'SUPERVISOR_EXECUTION_DENIED' } }
+  }
+  return { tool, validateExecution, executionDenial }
+}
