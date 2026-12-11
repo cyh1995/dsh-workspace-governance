@@ -1,6 +1,6 @@
 {
   "name": "comfy-workspace-governance",
-  "version": "0.5.0-issue-queue.1",
+  "version": "0.5.0-issue-queue.2",
   "private": true,
   "description": "Workspace evidence, GitHub work queue and cross-session approval for DeepSeek Harness",
   "scripts": {

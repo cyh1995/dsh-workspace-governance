@@ -109,10 +109,12 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   async function existing(files, number, signal) {
     return readWorkspaceTask(ctx, files, taskId(repository, number), signal, { optional: true })
   }
-  async function inspect(number, signal) {
+  async function inspect(number, signal, { previewOnly = false } = {}) {
     const [issue, actor] = await Promise.all([client.issue(number, signal), client.viewer(signal)])
-    if (!Number.isSafeInteger(actor?.id) || approvers.has(actor.id)) {
-      throw new Error('GitHub 连接需要使用独立账号，凭据所属账号不能是工作单审批人。')
+    if (!Number.isSafeInteger(actor?.id)) throw new Error('无法识别 GitHub 凭据所属账号。')
+    const independentIdentity = !approvers.has(actor.id)
+    if (!independentIdentity && !previewOnly) {
+      throw new Error('领取和状态写回使用独立账号。当前凭据可执行只读预览。')
     }
     if (issue.number !== number || issue.pull_request || !labelNames(issue).includes(issueLabel)) {
       throw new Error(`工作单需要属于 ${repository} 并带 ${issueLabel} 标签。`)
@@ -120,7 +122,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     const plan = planFromIssue(repository, issue, routes)
     const comments = await client.comments(number, signal)
     const approval = issue.state === 'open' ? latestApproval(comments, approvers, plan) : { state: 'closed' }
-    return { issue, plan, approval, comments, actor }
+    return { issue, plan, approval, comments, actor, independentIdentity }
   }
   function requireReady(record, snapshot) {
     if (snapshot.approval.state !== 'ready' || (record && (!samePlan(record, snapshot.plan) || record.assignment.route !== snapshot.plan.route))) {
@@ -296,9 +298,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
           (samePlan(found.record, snapshot.plan) ? snapshot.approval.state : 'changed')
         return { status: 'found', approval, task: found.record }
       }
-      const snapshot = await inspect(number, signal)
+      const snapshot = await inspect(number, signal, { previewOnly: args.action === 'preview' })
       if (id !== supervisorSession && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
       if (args.action === 'preview') return { ...snapshot.plan, approval: snapshot.approval,
+        connection: snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
         ready_command: `/dsh ready ${snapshot.plan.revision}` }
       if (args.action === 'claim') return claim(files, id, exec, snapshot)
       const found = await existing(files, number, signal)

@@ -114,7 +114,7 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
       writeBack: false
 ```
 
-先在隔离 profile 验收。`tokenEnv` 是宿主的变量名，凭据使用与人工审批人分开的专用 GitHub 账号。连接一个指定仓库，读取阶段给 Issues 读权限及 Metadata 读权限，写回阶段给 Issues 写权限。保持现用的跨会话、队员和受管 GPU 审批配置。需要限制主管使用某个精确的执行工具时，可配置 `githubQueue.workerOnlyTools`，保持独立只读入口可用。插件以当前宿主的已配置会话 ID 识别领取人和验收人。
+先在隔离 profile 验收。`tokenEnv` 是宿主的变量名，凭据使用与人工审批人分开的专用 GitHub 账号。连接一个指定仓库，读取阶段给 Issues 读权限及 Metadata 读权限，写回阶段给 Issues 写权限。只读 `preview` 可用人工账号现有的读取连接，返回 `same_account_preview_only`。试点领取与写回使用独立连接账号。保持现用的跨会话、队员和受管 GPU 审批配置。需要限制主管使用某个精确的执行工具时，可配置 `githubQueue.workerOnlyTools`，保持独立只读入口可用。插件以当前宿主的已配置会话 ID 识别领取人和验收人。
 
 工作单带 `issueLabel`，正文包含四个 Markdown 标题 `### 线路`、`### 目标`、`### 停止条件`、`### 验收标准`。线路填配置中的单个键。`preview` 返回具体内容和 `/dsh ready sha256:…`。可信审批人核对原卡后在 GitHub 用原值发表评论。改动标题或正文会改变摘要。可信 `/dsh pause` 可暂停，但已经启动的外部作业仍以其现场回执和停止入口处理。
 

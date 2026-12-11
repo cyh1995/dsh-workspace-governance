@@ -1068,10 +1068,17 @@ test('claim requires a trusted immutable GitHub scope and pause prevents new man
   assert.equal(resume.task.task_id, task.task_id)
 })
 
-test('queue service token cannot be an approval principal', async t => {
+test('an approval principal can preview with the same account and cannot claim or write back', async t => {
   const q = queueFixture(t)
   q.api.viewer = { id: 101, login: 'reviewer' }
-  await assert.rejects(q.run('preview', 'source'), /独立账号/)
+  await q.authorize()
+  const preview = await q.run('preview', 'source')
+  assert.equal(preview.connection, 'same_account_preview_only')
+  assert.match(preview.ready_command, /^\/dsh ready sha256:[a-f0-9]{64}$/u)
+  assert.equal(preview.approval.state, 'ready')
+  for (const action of ['claim', 'publish']) await assert.rejects(q.run(action), /独立账号/)
+  assert.equal(q.files.size, 0)
+  assert.equal(q.api.posts, 0)
 })
 
 test('acceptance is independent, rechecks evidence hashes and makes the local revision terminal', async t => {
