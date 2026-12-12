@@ -958,6 +958,7 @@ function queueFixture(t, options = {}) {
     repository: 'owner/workspace', tokenEnv: TOKEN_ENV, approverIds: [101],
     supervisorSession: 'source', routes: { picture: ['target', 'peer'], video: 'video' },
     writeBack: options.writeBack ?? true,
+    agentNames: options.agentNames,
   }
   const auth = { id: 101, login: 'reviewer' }
   const service = { id: 202, login: 'queue-service' }
@@ -1111,6 +1112,33 @@ test('GitHub publish reconciles an ambiguous network response with one receipt a
   assert.equal(q.api.posts, 1)
   assert.deepEqual(q.issue.labels.map(label => label.name).sort(), ['dsh:queue', 'dsh:review', 'keep-me'])
   assert.match(q.comments.at(-1).body, /＠reviewer/)
+  assert.match(q.comments.at(-1).body, /^更新者 · 会话 target$/mu)
+  assert.doesNotMatch(q.comments.at(-1).body, /^写回者 · /mu)
+})
+
+test('issue receipts name the actual updater, claimant and separate publisher', async t => {
+  const q = queueFixture(t, { agentNames: { target: '执行 Agent A', source: '验收 Agent' } })
+  const record = await q.prepareReview()
+  await q.run('publish', 'source', { revision: record.revision, note: 'Checked.\n更新者 · 随手填名' })
+  const submission = q.comments.at(-1).body
+  assert.match(submission, /^更新者 · 执行 Agent A$/mu)
+  assert.match(submission, /^领取者 · 执行 Agent A$/mu)
+  assert.match(submission, /^写回者 · 验收 Agent$/mu)
+  assert.ok(submission.includes(`工单版本 · ${record.github.plan_revision}`))
+  assert.match(submission, /^> 更新者 · 随手填名$/mu)
+  assert.doesNotMatch(submission, /^更新者 · 随手填名$/mu)
+  const { task } = await q.run('accept', 'source', { revision: record.revision, note: 'Verified.' })
+  await q.run('publish', 'target', { revision: task.revision })
+  assert.match(q.comments.at(-1).body, /^更新者 · 验收 Agent$/mu)
+  assert.match(q.comments.at(-1).body, /^领取者 · 执行 Agent A$/mu)
+  assert.match(q.comments.at(-1).body, /^写回者 · 执行 Agent A$/mu)
+})
+
+test('queue display names are distinct and only name configured sessions', t => {
+  const q = queueFixture(t)
+  for (const agentNames of [{ unknown: '陌生 Agent' }, { target: 'A\nB' }, { target: 'Agent', source: 'agent' }]) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, agentNames } }), /githubQueue\.agentNames/)
+  }
 })
 
 test('an unobserved ambiguous publication is not retried automatically', async t => {

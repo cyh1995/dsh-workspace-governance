@@ -7,6 +7,7 @@ const READY = /^\/dsh ready (sha256:[a-f0-9]{64})$/u
 const PAUSE = '/dsh pause'
 const ROUTE = /^[a-z][a-z0-9_-]{0,31}$/u
 const SESSION = /^[\w.-]{1,128}$/u
+const AGENT_NAME = /^[\p{L}\p{M}\p{N} ()_.-]{1,64}$/u
 const LABEL = /^[a-z0-9][a-z0-9:_-]{0,45}$/u
 const FIELDS = new Map([['线路', 'route'], ['目标', 'goal'], ['停止条件', 'stop'], ['验收标准', 'acceptance']])
 const STATUSES = {
@@ -75,7 +76,8 @@ function safeNote(value) {
 
 export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config) {
   const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
-    approverIds, supervisorSession, routes: configured, writeBack = false, workerOnlyTools = [] } = config ?? {}
+    approverIds, supervisorSession, routes: configured, writeBack = false, workerOnlyTools = [],
+    agentNames = {} } = config ?? {}
   const routes = new Map(Object.entries(configured ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
   if (!workspaceRoot || typeof remote !== 'string' || !/^[a-z\d][\w-]{0,38}\/[\w.-]{1,100}$/iu.test(remote ?? '') ||
       ['.', '..'].includes(remote?.split('/')[1]) || !/^DSH_[A-Z\d_]{1,75}$/u.test(tokenEnv) ||
@@ -96,6 +98,21 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   const activePublications = new Set()
   const workers = new Set([...routes.values()].flat())
   const restricted = new Set(workerOnlyTools)
+  if (!agentNames || typeof agentNames !== 'object' || Array.isArray(agentNames)) {
+    throw new Error('githubQueue.agentNames 需要会话 ID 到可读名称的映射。')
+  }
+  const names = new Map(Object.entries(agentNames))
+  if ([...names].some(([id, name]) => (id !== supervisorSession && !workers.has(id)) ||
+      typeof name !== 'string' || !AGENT_NAME.test(name) || name.trim() !== name)) {
+    throw new Error('githubQueue.agentNames 只接受已配置的会话和 1 到 64 字符的单行名称。')
+  }
+  if (new Set([...names.values()].map(name => name.normalize('NFC').toLowerCase())).size !== names.size) {
+    throw new Error('githubQueue.agentNames 中各会话的名称必须不同。')
+  }
+  function actorName(id) {
+    if (typeof id !== 'string' || !SESSION.test(id)) return '未记录会话'
+    return names.get(id) ?? `会话 ${id}`
+  }
   function caller(exec) {
     const id = exec.agent?.session?.id
     if (!(id === supervisorSession || workers.has(id)) || ctx.get('agents')?.get(id) !== exec.agent) {
@@ -194,7 +211,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     await writeWorkspaceTask(ctx, target, next, { kind: 'replaceIfVersion', version: stat.version }, exec)
     return { status: accepted ? 'accepted' : 'returned', task: next }
   }
-  async function publish(found, files, snapshot, exec, note) {
+  async function publish(found, files, snapshot, id, exec, note) {
     if (!writeBack) throw new Error('当前试点未启用 GitHub 状态写回。')
     const { record, target, stat } = found
     requireReady(record, snapshot)
@@ -215,13 +232,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       const desired = STATUSES[record.stage]
       if (!comment) {
         const body = [markerFor(record.revision), `DSH 工作单进度 · ${desired}`, '',
+          `更新者 · ${actorName(record.updated_by)}`,
+          `领取者 · ${actorName(record.assignment.owner_session)}`,
+          id !== record.updated_by && `写回者 · ${actorName(id)}`,
+          `工单版本 · ${record.github.plan_revision}`,
           `执行记录 ${record.task_id} · 本地版本 ${record.revision} · 线路 ${record.assignment.route}`,
           record.links?.trial_id && `试验 ${record.links.trial_id}`,
           record.trial_execution?.prompt_id && `运行 ${record.trial_execution.prompt_id}`,
           record.checkpoint?.continuation && `停点 ${record.checkpoint.continuation}`,
           record.checkpoint?.criterion_result && `验收项 ${record.checkpoint.criterion_result}`,
           ...((record.checkpoint?.evidence ?? []).map(entry => `证据 ${safeNote(entry.path)} 行 ${entry.line} · ${entry.sha256}`)),
-          note && safeNote(note)].filter(Boolean).join('\n')
+          note && `备注\n${safeNote(note).split(/\r?\n/u).map(line => `> ${line}`).join('\n')}`].filter(Boolean).join('\n')
         await writeWorkspaceTask(ctx, target, { ...record,
           github_publication: { revision: record.revision, pending: true } },
         { kind: 'replaceIfVersion', version: stat.version }, exec)
@@ -309,7 +330,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         throw new Error('工作单未领取或版本已变化。先 resume 核对当前记录。')
       }
       selfOrReviewer(id, found.record)
-      if (args.action === 'publish') return publish(found, files, snapshot, exec, args.note)
+      if (args.action === 'publish') return publish(found, files, snapshot, id, exec, args.note)
       if (args.action === 'accept' || args.action === 'return') return review(found, files, snapshot, id, exec, args)
       throw new Error('未知的工作单队列操作。')
     },

@@ -111,6 +111,10 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
       supervisorSession: '<验收和协调会话 ID>'
       routes:
         picture: ['<图片会话 A>', '<图片会话 B>']
+      agentNames:
+        '<验收和协调会话 ID>': '验收 Agent'
+        '<图片会话 A>': '图片 Agent A'
+        '<图片会话 B>': '图片 Agent B'
       writeBack: false
 ```
 
@@ -127,6 +131,8 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
 | `publish` | 显式启用 `writeBack` 后，领取人或主管按当前版本写入结构化评论和状态标签。评论发送结果不明时先回查同一版本。 |
 
 使用写回前在 GitHub 仓库创建 `dsh:working`、`dsh:blocked`、`dsh:review`、`dsh:done` 标签。`publish` 更新这些标签并保留原有标签。GitHub Issue 关闭由现有人工关单流程负责。写回评论只含结构化进展、任务及试验证据引用，`note` 填可发到该仓库的摘要。`publish_unknown` 保留待查记录，请按回执对账。插件以单个工作区宿主为队列控制入口。
+
+新写回的回执根据宿主会话记录署名，包含更新者、原领取者和工单版本。由另一会话代写 GitHub 时同时列出写回者。可在 `agentNames` 给已配置会话指定不同的显示名，未设置时显示会话 ID。自由备注单独引用。GitHub 显示的账号对应实际写回所用的凭据。
 
 定时唤醒可在验收后使用 DSH `schedule_create` 让已配置的 Worker 会话检查同一路线。领取授权只覆盖原工作单的范围，独立的下载、GPU、跨会话消息与生产操作沿用现行审批。 [DSH 定时任务](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/tool-catalog.md#schedule_create)
 
