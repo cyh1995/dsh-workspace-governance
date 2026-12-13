@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util'
 
 // These are model-facing delivery entry points, including the workspace's reply alias.
-const SEND_TOOLS = new Set(['session_send', 'session_ask', 'session_reply'])
+const NATIVE_SEND_TOOL = 'session_send_message'
+const SEND_TOOLS = new Set(['session_send', 'session_ask', 'session_reply', NATIVE_SEND_TOOL])
 const TEAM_TARGET_TOOLS = new Set(['send_message', 'interrupt_agent'])
 const TEAM_TOOLS = ['subagent', 'subagent_fork', 'subagent_oar', ...TEAM_TARGET_TOOLS]
 const APPROVAL_MS = 120_000
@@ -13,7 +14,7 @@ function deny(exec, reason) {
 
 export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval, taskRouting, queueDenial }) {
   const controlled = new Set(controlledTools)
-  if (crossSessionApproval) for (const name of [...SEND_TOOLS, 'session_send_message']) controlled.add(name)
+  if (crossSessionApproval) for (const name of SEND_TOOLS) controlled.add(name)
   if (teamApproval) for (const name of TEAM_TOOLS) controlled.add(name)
   const isTrialAction = exec => trialApproval && exec.name === 'workspace_comfy_trial'
     && ['fetch', 'run'].includes(exec.arguments?.action)
@@ -52,17 +53,21 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     }
     let detail = name
     let target
+    let targetId
     if (SEND_TOOLS.has(name)) {
-      const { session: id, message, mode, force_insert: force } = args ?? {}
+      const native = name === NATIVE_SEND_TOOL
+      const { session, session_id: nativeSession, message, mode, force_insert: force } = args ?? {}
+      const id = native ? nativeSession : session
       if (typeof id !== 'string' || id !== id.trim() || !id || id === caller.session.id ||
           typeof message !== 'string' || !message.trim()) {
         return deny(exec, '发送需要指定另一会话的确切 ID 和消息正文。先用 session_list 核对。')
       }
       target = liveAgent(id)
-      if (!target || target.id !== id) {
+      if (!native && (!target || target.id !== id)) {
         return deny(exec, '目标会话需已打开。请核对 session_list 中的确切 ID 后再发送。')
       }
-      const delivery = force === true ? 'force_insert' : (mode ?? 'queue')
+      targetId = id
+      const delivery = native ? 'native' : force === true ? 'force_insert' : (mode ?? 'queue')
       detail = `${name} → ${id} (${delivery})`
     }
     if (taskRouting?.isDispatch(name, args)) {
@@ -71,7 +76,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
       } catch (error) {
         return deny(exec, error.message)
       }
-      const grant = { name, callId, caller, target, args, signal: exec.signal, routed: true }
+      const grant = { name, callId, caller, target, targetId, args, signal: exec.signal, routed: true }
       if (!matchesGrant(exec, grant)) return deny(exec, '派单参数或目标已变化。')
       grants.set(exec, grant)
       return { kind: 'allow' }
@@ -110,7 +115,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     if (outcome !== 'allowed-once' || signal.aborted) {
       return deny(exec, `本次动作未获批准 (${outcome})。等待用户下一次明确指令。`)
     }
-    const grant = { name, callId, caller, target, teamTarget, args, signal }
+    const grant = { name, callId, caller, target, targetId, teamTarget, args, signal }
     if (!matchesGrant(exec, grant)) return deny(exec, '审批期间调用参数或目标发生变化。请重新确认。')
     grants.set(exec, grant)
     return { kind: 'allow' }
@@ -120,7 +125,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     return grant && !grant.signal.aborted && !exec.signal.aborted &&
       grant.name === exec.name && grant.callId === exec.callId && grant.caller === exec.agent &&
       isDeepStrictEqual(grant.args, exec.arguments) &&
-      (!grant.target || liveAgent(grant.args.session) === grant.target)
+      (!grant.target || liveAgent(grant.targetId) === grant.target)
   }
 
   ctx.tools.guard(exec => {

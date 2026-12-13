@@ -120,6 +120,31 @@ test('one cross-session approval is bound to one call and actual delivery', asyn
   }
 })
 
+test('DSH native session delivery approves the exact session_id once', async () => {
+  const f = fixture()
+  apply(f.ctx, { crossSessionApproval: true })
+  const args = { session_id: 'target', message: 'Read the latest task receipt.' }
+  const send = f.call('session_send_message', args)
+  assert.equal((await f.pre(f.call('session_send_message', { ...args, session_id: 'source' }))).kind, 'deny')
+  assert.equal(f.approvalCalls.length, 0)
+  assert.equal(f.guard(send).info.code, 'CROSS_SESSION_DENIED')
+  assert.equal((await f.pre(send)).kind, 'allow')
+  assert.match(f.approvalCalls[0].reason, /target.*native/)
+  assert.equal(f.guard(send), undefined)
+  let deliveries = 0
+  const deliver = async () => { deliveries++; return { isError: false } }
+  assert.equal((await f.dispatchTo(send, deliver)).isError, false)
+  assert.equal((await f.dispatchTo(send, deliver)).isError, true)
+  assert.equal(deliveries, 1)
+
+  const subsequent = f.call('session_send_message', args, { id: 'second' })
+  assert.equal((await f.pre(subsequent)).kind, 'allow')
+  f.agents.set('target', { id: 'target' })
+  assert.equal(f.guard(subsequent).info.code, 'CROSS_SESSION_DENIED')
+  assert.equal((await f.dispatchTo(subsequent, deliver)).isError, true)
+  assert.equal(deliveries, 1)
+})
+
 test('denial, cancellation, unconfirmed target and other policy refusals leave delivery at zero', async () => {
   for (const decision of ['rejected', 'unavailable', 'cancelled']) {
     const f = fixture({ decision })
