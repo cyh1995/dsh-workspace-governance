@@ -16,8 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.0
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.1
 ```
+
+`v0.4.1` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
