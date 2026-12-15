@@ -969,64 +969,89 @@ test('a managed task binds to the assigned session only after it claims', async 
   assert.equal((await target.recovery()).completed, 1)
 })
 
+const policy = {schema:'image-long/v1',recipe:'image_v46',verbs:['开','开启','启动','跑','开始'],
+  active:['图片长任务','图片线长任务'],new:['新角色图片长任务'],evening_hour:20,review:{minimum:.63}}
 function imageFixture() {
-  const f = fixture()
-  apply(f.ctx, { ...pictureRouting, imagePermitRoute:'picture' })
-  const plan = {schema:'image_production/v1',recipe:'image_v46',run_id:'run01',items:[{}],
-    global_limit:90,per_person_limit:7,hours:6,coverage:{alice:7},
-    review:{position_min_iou:0.64,incident:{sha256:'sample'},position_evidence:{sha256:'sample'}}}
-  const dir='runtime/image_runs/run01/'
-  f.put(dir+'plan.json',plan)
+  const f=fixture()
+  apply(f.ctx,{...pictureRouting,imagePermitRoute:'picture'})
+  f.put('configs/image_long_task.json',policy)
   const send = (text, kind='user', time=Date.now(), from='source') =>
-    f.listeners.get('session/event')(f.agents.get(from).session, {type:'user/message',time,seq:15,
+    f.listeners.get('session/event')(f.agents.get(from).session,{type:'user/message',time,seq:15,
       data:{source:{kind},content:[{type:'text',text}]}})
-  const run = (action,from='source') => f.run('workspace_image_permit',{action,run_id:'run01'},{from})
-  return {...f,plan,dir,send,run}
+  const resolve = () => f.run('workspace_image_permit',{action:'resolve'})
+  const claim = (run_id,from='target') => f.run('workspace_image_permit',{action:'claim',run_id},{from})
+  return {...f,send,resolve,claim}
 }
 
-test('direct approval binds grant to plan and only the routed worker claims once', async () => {
+test('session identity works without routing and detects live bindings', async () => {
+  const plain=fixture()
+  applyPlugin(plain.ctx,{mode:'prompt'})
+  assert.deepEqual(await plain.run('workspace_session_identity',{}),
+    {session_id:'source',registered:true,workspace:false,role:null,image_pair_live:false})
   const f=imageFixture()
-  const p=await f.run('preview')
-  f.send(p.phrase)
-  f.send('context','runtime-context')
-  assert.equal((await f.run('issue')).status,'issued')
-  await assert.rejects(f.run('issue'))
-  await assert.rejects(f.run('claim'))
-  assert.equal((await f.run('claim','target')).status,'claimed')
-  await assert.rejects(f.run('claim','target'))
-  assert.equal(f.approvalCalls.length,0)
+  const check=from=>f.run('workspace_session_identity',{},{from})
+  assert.equal((await check('source')).role,'supervisor')
+  assert.equal((await check('target')).role,'picture')
+  assert.equal((await check('target')).image_pair_live,true)
+  f.agents.delete('target')
+  assert.equal((await check('source')).image_pair_live,false)
 })
 
-test('cannot use indirect, expired, cancelled, negative or wrong-session instructions', async () => {
-  const f=imageFixture()
-  const p=await f.run('preview')
-  for (const args of [[p.phrase,'agent-message'],[p.confirmation,'agent-message'],['继续'],
-    ['不要'+p.confirmation],[p.confirmation,'user',Date.now()-1000000],
-    [p.confirmation,'user',Date.now(),'target'],[p.phrase]]) {
-    f.send(...args)
-    await assert.rejects(f.run('issue'))
+test('one direct request resolves aliases without a confirmation or model parameters', async () => {
+  for (const phrase of ['开启图片长任务','开图片长任务','帮我启动图片线长任务吧','请把图片长任务开起来','开始图片长任务！']) {
+    const f=imageFixture()
+    f.send(phrase)
+    f.send('context','runtime-context')
+    const p=await f.resolve()
+    assert.equal(p.scope_key,'active')
+    assert.equal(p.expires_epoch,null)
+    assert.equal(p.total,null)
+    assert.equal(f.approvalCalls.length,0)
+    await assert.rejects(f.resolve())
+    await assert.rejects(f.claim(p.run_id,'source'))
+    const dir='runtime/image_runs/'+p.run_id+'/'
+    const {createHash}=await import('node:crypto')
+    const sha=createHash('sha256').update(f.files.get('/workspace/'+dir+'user-grant.json').body).digest('hex')
+    const plan={schema:'image_production/v1',recipe:'image_v46',run_id:p.run_id,items:[{},{}],
+      actors:{a:{},b:{}},global_limit:20,per_person_limit:10,expires_epoch:null,grant_sha256:sha,
+      review:{position_min_iou:.63,incident:{sha256:'i'},position_evidence:{sha256:'e'}}}
+    f.put(dir+'plan.json',{...plan,global_limit:90})
+    await assert.rejects(f.claim(p.run_id))
+    f.put(dir+'plan.json',plan)
+    assert.equal((await f.claim(p.run_id)).status,'claimed')
+    await assert.rejects(f.claim(p.run_id))
   }
-  f.send(p.confirmation)
-  f.send('停止生产')
-  await assert.rejects(f.run('issue'))
 })
 
-test('approval and claim cannot cross a changed plan', async () => {
+test('indirect, ambiguous, expired, cancelled and modified inputs cannot issue',async()=>{
   const f=imageFixture()
-  const p=await f.run('preview')
-  f.send(p.confirmation)
-  f.put(f.dir+'plan.json',{...f.plan,hours:8})
-  await assert.rejects(f.run('issue'))
-  const q=await f.run('preview')
-  f.send(q.confirmation)
-  await f.run('issue')
-  f.put(f.dir+'plan.json',f.plan)
-  await assert.rejects(f.run('claim','target'))
+  const phrase='开启图片长任务'
+  for(const a of [[phrase,'agent-message'],['继续'],['不要'+phrase],[phrase+'吗？'],['他说'+phrase],
+    [phrase+'，只跑一人'],[phrase,'user',Date.now()-1000000],[phrase,'user',Date.now(),'target']]) {
+    f.send(...a)
+    await assert.rejects(f.resolve())
+  }
+  f.send(phrase)
+  await assert.rejects(f.run('workspace_image_permit',{action:'resolve',total:900}))
+  f.send('取消')
+  await assert.rejects(f.resolve())
+})
+
+test('Shanghai time and explicit total apply only to this batch',async()=>{
+  const {interpret}=await import('./image-permit.mjs')
+  const at=Date.parse('2026-12-15T16:00:00+08:00')/1000
+  const intent=interpret('今晚开启图片长任务，90张左右，跑6个小时，明早八点前结束',policy,at)
+  assert.equal(interpret('今晚跑一下新角色，优先保证质量，明早八点前结束，有问题自己处理，明早给我报告',policy,at).scope_key,'new')
+  assert.throws(()=>interpret('今晚把新加的13个角色都跑一下，90张左右，跑6个小时',policy,at))
+  assert.equal(intent.total,90)
+  assert.equal(intent.not_before,at+4*3600)
+  assert.equal(intent.expires_epoch,at+10*3600)
+  assert.equal(interpret('启动图片长任务，明早八点前结束',policy,at).expires_epoch,at+16*3600)
 })
 
 test('supervisor cannot run common direct production commands', () => {
   const f=imageFixture()
-  for (const command of ['python tools/image_run.py execute --run-id x','python tools/night_chain.py --run-id x']) {
+  for (const command of ['python tools/image_run.py prepare --run-id x','python tools/image_run.py execute --run-id x','python tools/night_chain.py --run-id x']) {
     assert.equal(f.guard(f.call('shell',{command})).info.code,'IMAGE_WORKER_ONLY')
     assert.equal(f.guard(f.call('shell',{command},{from:'target'})),undefined)
   }

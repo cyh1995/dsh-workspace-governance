@@ -1,4 +1,4 @@
-import { imagePermit } from './image-permit.mjs'
+import { imagePermit, sessionIdentity } from './image-permit.mjs'
 import { isAbsolute } from 'node:path'
 import { comfyTrialTool } from './comfy-trial.mjs'
 import { teamTool } from './team.mjs'
@@ -134,7 +134,7 @@ export function apply(ctx, {
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const policy = () => [
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
-    permit && '图片生产先由执行人准备固定计划。主管用 workspace_image_permit preview 展示批次、角色和额度，收到直接用户批准后 issue 一次，指定图片会话 claim 后才能预检与执行。不可代填批准、代跑、重建预算、自动解除停线。未启用或已停线则报告阻塞。',
+    permit && "用户直接要求开启图片长任务时，主管立即 workspace_image_permit resolve，不要问角色、配额或再确认。按返回的 route 固定派单，图片会话 prepare、claim、preflight 后按原窗口执行。缺依据、停线或未发布时只报告阻塞，不自动恢复。",
     routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先读原任务再 claim。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
@@ -151,6 +151,7 @@ export function apply(ctx, {
     if (workspaceRoot) ctx.provide?.('workspaceTaskRecovery', taskRecoveryService(ctx, workspaceRoot, controlledTools))
     ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing))
     ctx.tools.register(teamTool(ctx, workspaceRoot))
+    ctx.tools.register(sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute))
     if (permit) ctx.tools.register(permit)
     if (trial) ctx.tools.register(trial.tool)
   }
