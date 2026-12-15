@@ -3,7 +3,10 @@ import { workspaceFiles } from './workspace.mjs'
 
 const MESSAGE_PREFIX = '接收工作区任务 '
 const MESSAGE = /^接收工作区任务 ([\da-f-]{36})，指令版本 ([1-9][0-9]*)$/u
-const SEND_KEYS = new Set(['session', 'message', 'mode', 'force_insert'])
+const SEND_ADAPTERS = new Map([
+  ['classic', { field: 'session', mode: 'queue' }],
+  ['lzlrt', { field: 'session_id', mode: 'followup' }],
+])
 const ROUTING_TOOLS = new Set(['workspace_task', 'session_send'])
 
 function sessionId(value) {
@@ -17,6 +20,10 @@ function revised(record, assignment, caller) {
 
 export function taskRouting(ctx, workspaceRoot, config) {
   const { supervisorSession, routes, workerOnlyTools = [] } = config ?? {}
+  const adapter = SEND_ADAPTERS.get(config?.sendAdapter === undefined ? 'classic' : config.sendAdapter)
+  if (!adapter) throw new Error('taskRouting.sendAdapter 只能为 classic 或 lzlrt。')
+  const sendKeys = new Set([adapter.field, 'message', 'mode'])
+  if (adapter.field === 'session') sendKeys.add('force_insert')
   const entries = routes && typeof routes === 'object' && !Array.isArray(routes) ? Object.entries(routes) : []
   if (!workspaceRoot || !sessionId(supervisorSession) || !entries.length ||
     entries.some(([key, id]) => !/^[a-z][a-z0-9_-]{0,31}$/u.test(key) || !sessionId(id) || id === supervisorSession)) {
@@ -45,6 +52,7 @@ export function taskRouting(ctx, workspaceRoot, config) {
 
   return {
     keys: [...targets.keys()],
+    sendField: adapter.field,
     executionDenial(exec) {
       const trialExecution = exec.name === 'workspace_comfy_trial'
         && ['fetch', 'run'].includes(exec.arguments?.action)
@@ -82,9 +90,9 @@ export function taskRouting(ctx, workspaceRoot, config) {
       const assignment = record.assignment
       if (action !== 'assign' || assignment.dispatch_call_id || record.stage !== 'in_progress') return record
       return { ...record, dispatch: {
-        session: assignment.owner_session,
+        [adapter.field]: assignment.owner_session,
         message: `${MESSAGE_PREFIX}${record.task_id}，指令版本 ${assignment.task_revision}`,
-        mode: 'queue',
+        mode: adapter.mode,
       } }
     },
     isDispatch(name, args) {
@@ -92,9 +100,10 @@ export function taskRouting(ctx, workspaceRoot, config) {
     },
     async checkDispatch(exec, args, target, { recordAttempt = false } = {}) {
       const message = MESSAGE.exec(args.message)
-      if (!message || args.mode !== 'queue' || (args.force_insert !== undefined && args.force_insert !== false) ||
-        Object.keys(args).some(name => !SEND_KEYS.has(name)) || !verifiedSession(exec.agent, supervisorSession) ||
-        !verifiedSession(target, args.session)) {
+      const recipient = args[adapter.field]
+      if (!message || args.mode !== adapter.mode || (args.force_insert !== undefined && args.force_insert !== false) ||
+        Object.keys(args).some(name => !sendKeys.has(name)) || !verifiedSession(exec.agent, supervisorSession) ||
+        !verifiedSession(target, recipient)) {
         throw new Error('固定派单仅接受配置会话的原始排队参数。')
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
@@ -102,7 +111,7 @@ export function taskRouting(ctx, workspaceRoot, config) {
       const existing = await readWorkspaceTask(ctx, files, message[1], exec.signal)
       const assignment = existing.record.assignment
       if (existing.record.stage !== 'in_progress' || assignment?.assigned_by !== supervisorSession ||
-        assignment.owner_session !== args.session || targets.get(assignment.route) !== args.session ||
+        assignment.owner_session !== recipient || targets.get(assignment.route) !== recipient ||
         String(assignment.task_revision) !== message[2]) {
         throw new Error('派单目标、状态或指令版本已变化。读取原任务后核对。')
       }

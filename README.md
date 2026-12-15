@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.3
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.4
 ```
 
-`v0.4.3` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.4` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -44,7 +44,7 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 
 ### 固定路由和领取
 
-在选定工作区启用跨会话审批，并配置负责派单的会话和接单角色。示例角色名 `review` 可以按自己的分工调整。会话 ID 可通过 `session_list` 核对。
+在选定工作区启用跨会话审批，并配置负责派单的会话和接单角色。示例角色名 `review` 可以按自己的分工调整。会话 ID 由各会话调用 `workspace_session_identity` 核对。固定路由使用在线会话的真实 ID。
 
 ```yaml
 - id: comfy-workspace-governance
@@ -53,12 +53,18 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
     workspaceRoot: 'D:/projects/example-workspace'
     crossSessionApproval: true
     taskRouting:
+      # 使用 @lzlrt/dsh-cross-session 时取消下一行注释
+      # sendAdapter: lzlrt
       # 只有主管另有只读 Git 入口时再把通用 shell 列为执行角色专用。
       # workerOnlyTools: [pwsh]
       supervisorSession: '<派单会话 ID>'
       routes:
         review: '<接收会话 ID>'
 ```
+
+按实际安装的跨会话插件配置 `taskRouting.sendAdapter`。默认 `classic` 适配 session + queue。[lzlrt 版本](https://github.com/lzlrt/dsh-cross-session) 选 `lzlrt`，生成 session_id + followup，避免默认插队。不要混用字段或手动改写投递参数。该配置仅适配 session_send，普通消息仍需审批，原生 session_send_message 不承担固定派单。
+
+升级前已分配但未投递的任务先 read。没有 dispatch_call_id 且版本未变时，按当前 revision 和原 route 再 assign 可取得新格式的 dispatch，不需要新建任务。已有尝试记录时先核实送达和领取，禁止重发。
 
 1. 主管为已获交办的新任务用 `workspace_task start` 登记目标、停点和 `route`。登记与指定执行人在同一次写入完成，并返回派单参数。已有任务用 `assign` 配合当前 `revision`，并可读取它已有的执行人。
 2. 使用返回的 `dispatch` 参数调用 `session_send`。仅匹配已配置会话、任务版本和排队参数的首次投递，才按固定路由处理。插件在投递前记录尝试的调用 ID。

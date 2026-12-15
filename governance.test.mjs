@@ -1057,3 +1057,48 @@ test('supervisor cannot run common direct production commands', () => {
   }
   assert.equal(f.guard(f.call('shell',{command:'python tools/image_run.py status --run-id x'})),undefined)
 })
+
+test('lzlrt reissues only the envelope of an unattempted assignment and queues once', async () => {
+  const old = fixture()
+  apply(old.ctx, pictureRouting)
+  const prior = await assignedPicture(old)
+  const f = fixture({ files: old.files })
+  delete f.services.approval
+  apply(f.ctx, { crossSessionApproval: true, taskRouting: { ...pictureRouting.taskRouting, sendAdapter: 'lzlrt' } })
+  const request = { action: 'assign', task_id: prior.task_id, revision: prior.revision, route: 'picture' }
+  const task = await f.run('workspace_task', request)
+  assert.deepEqual(task.assignment, prior.assignment)
+  assert.equal(task.revision, prior.revision)
+  assert.deepEqual(task.dispatch, { session_id: 'target', mode: 'followup', message: prior.dispatch.message })
+  for (const bad of [prior.dispatch, {session:'target'}, {session_id:'source'}, {session_id:'other'},
+    {mode:'queue'}, {mode:'steer'}, {mode:undefined}, {reply_to:'other'}, {force_insert:false},
+    {message:'普通消息'}, {message:task.dispatch.message+'x'}]) {
+    const exec = f.call('session_send', { ...task.dispatch, ...bad })
+    assert.equal((await f.pre(exec)).kind, 'deny')
+  }
+  const exec = f.call('session_send', task.dispatch)
+  assert.equal((await f.pre(exec)).kind, 'allow')
+  assert.equal(f.guard(exec), undefined)
+  let sent = 0
+  await f.dispatchTo(exec, async () => { sent++; return {isError:false} })
+  assert.equal(sent, 1)
+  const latest = await f.run('workspace_task', {action:'read',task_id:task.task_id})
+  assert.ok(latest.assignment.dispatch_call_id)
+  assert.equal((await f.run('workspace_task', {...request,revision:latest.revision})).dispatch, undefined)
+  assert.equal((await f.pre(f.call('session_send',task.dispatch))).kind,'deny')
+  const claimed = await f.run('workspace_task', {action:'claim',task_id:task.task_id,revision:latest.revision}, {from:'target'})
+  assert.ok(claimed.assignment.claimed_at)
+})
+
+test('lzlrt free text requires approval and mismatched adapter fields fail closed', async () => {
+  const f = fixture()
+  apply(f.ctx,{crossSessionApproval:true,taskRouting:{...pictureRouting.taskRouting,sendAdapter:'lzlrt'}})
+  const args = {session_id:'target',message:'hello'}
+  assert.equal((await f.pre(f.call('session_send',args))).kind,'allow')
+  assert.equal(f.approvalCalls.length,1)
+  assert.match(f.approvalCalls[0].reason,/steer/)
+  const classic=fixture()
+  apply(classic.ctx,pictureRouting)
+  assert.equal((await classic.pre(classic.call('session_send',args))).kind,'deny')
+  assert.throws(()=>apply(fixture().ctx,{crossSessionApproval:true,taskRouting:{...pictureRouting.taskRouting,sendAdapter:'unknown'}}),/sendAdapter/)
+})
