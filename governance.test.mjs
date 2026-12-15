@@ -1150,3 +1150,93 @@ test('routed QA submits through task storage even when chat is unavailable',asyn
   assert.equal((await read()).revision,updated.revision)
   assert.equal(f.delivered.length,1)
 })
+
+async function notificationFixture(enabled = true) {
+  const f = fixture()
+  delete f.services.approval
+  const config = { ...pictureRouting, taskRouting: { ...pictureRouting.taskRouting, notifySupervisor: enabled } }
+  apply(f.ctx, config)
+  const inbox = []
+  const supervisor = f.agents.get('source')
+  supervisor.followup = message => inbox.push(message)
+  const task = await assignedPicture(f)
+  const send = f.call('session_send', task.dispatch)
+  assert.equal((await f.pre(send)).kind, 'allow')
+  await f.dispatch(send)
+  const read = () => f.run('workspace_task', { action: 'read', task_id: task.task_id }, {from:'target'})
+  const worker = async (args, from='target') => f.run('workspace_task', {
+    task_id: task.task_id, revision: (await read()).revision, ...args,
+  }, { from })
+  await assert.rejects(f.run('workspace_task',{action:'claim',task_id:task.task_id},{from:'target'}),/read.*revision/)
+  await worker({ action:'claim' })
+  const update = stage => worker({ action:'update', stage, progress:'private observation', next:'private next' })
+  return { ...f, task, inbox, supervisor, read, worker, update }
+}
+
+test('checkpoint queues an attributed supervisor message without chat approval or caller text', async () => {
+  const f = await notificationFixture()
+  await f.update('in_progress')
+  assert.equal(f.inbox.length,0)
+  f.files.set('/workspace/result.txt',{body:'private observation'})
+  const result = await f.worker({ action:'update', stage:'ready_for_review', progress:'private', next:'private',
+    review_required:true, acceptance:'QA', checkpoint:{scope:f.task.subject,observation:'private observation',
+      continuation:'criterion_checked',criterion_result:'met',evidence:[{path:'result.txt',line:1,excerpt:'private observation'}]} })
+  assert.equal(result.notification.status,'queued')
+  const [msg] = f.inbox
+  assert.equal(msg.id,result.notification.message_id)
+  assert.deepEqual(msg.source,{kind:'agent-message',form:'relay',senderSessionId:'target'})
+  assert.ok(msg.content[0].text.includes(f.task.task_id))
+  assert.match(msg.content[0].text,/执行人自检通过/)
+  assert.doesNotMatch(msg.content[0].text,/private/)
+  assert.equal((await f.read()).receipt_check.evidence,'matched')
+  assert.equal((await f.worker({action:'notify'})).notification.status,'queued')
+  assert.equal(f.inbox.length,1)
+  assert.equal(f.approvalCalls.length,0)
+})
+
+test('offline supervisor leaves pending and concurrent retries enqueue only once', async () => {
+  const f = await notificationFixture()
+  f.agents.delete('source')
+  const result = await f.update('blocked')
+  assert.equal(result.notification.status,'pending')
+  f.agents.set('source',f.supervisor)
+  await assert.rejects(f.worker({action:'notify'},'source'))
+  await assert.rejects(f.worker({action:'notify',message:'redirect'}))
+  await assert.rejects(f.worker({action:'notify',revision:1}))
+  await Promise.allSettled([f.worker({action:'notify'}),f.worker({action:'notify'})])
+  assert.equal(f.inbox.length,1)
+  assert.match(f.inbox[0].content[0].text,/受阻/)
+  assert.equal((await f.read()).notification.status,'queued')
+  assert.equal((await f.read()).revision,result.revision)
+})
+
+test('archived or moved supervisor is not notified and ambiguous delivery is not repeated',async()=>{
+  const f = await notificationFixture()
+  f.services.workspaceRegistry={archivedSessionIds:['source']}
+  assert.equal((await f.update('waiting')).notification.status,'pending')
+  f.services.workspaceRegistry.archivedSessionIds=[]
+  f.supervisor.session.cwd='/elsewhere'
+  assert.equal((await f.worker({action:'notify'})).notification.status,'pending')
+  assert.equal(f.inbox.length,0)
+  f.supervisor.session.cwd='/workspace'
+  f.supervisor.followup = msg => { f.inbox.push(msg); throw new Error('ambiguous') }
+  assert.equal((await f.worker({action:'notify'})).notification.status,'unknown')
+  assert.equal((await f.worker({action:'notify'})).notification.status,'unknown')
+  assert.equal(f.inbox.length,1)
+})
+
+test('original worker may notify an earlier receipt only with the same active routing',async()=>{
+  const f=await notificationFixture(false)
+  const rec=await f.update('ready_for_review')
+  assert.equal(f.inbox.length,0)
+  await assert.rejects(f.worker({action:'notify'}))
+  for(const owner of ['other','target']) {
+    const g=fixture({files:f.files})
+    apply(g.ctx,{crossSessionApproval:true,taskRouting:{supervisorSession:'source',routes:{picture:owner},notifySupervisor:true}})
+    g.agents.get('source').followup=msg=>f.inbox.push(msg)
+    const send=g.run('workspace_task',{action:'notify',task_id:rec.task_id,revision:rec.revision},{from:'target'})
+    if(owner==='other') await assert.rejects(send)
+    else assert.equal((await send).notification.status,'queued')
+  }
+  assert.equal(f.inbox.length,1)
+})

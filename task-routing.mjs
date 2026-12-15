@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { readWorkspaceTask, writeWorkspaceTask } from './tasks.mjs'
 import { workspaceFiles } from './workspace.mjs'
 
@@ -20,6 +21,9 @@ function revised(record, assignment, caller) {
 
 export function taskRouting(ctx, workspaceRoot, config) {
   const { supervisorSession, routes, workerOnlyTools = [] } = config ?? {}
+  if (config?.notifySupervisor !== undefined && typeof config.notifySupervisor !== 'boolean') {
+    throw new Error('taskRouting.notifySupervisor 必须是布尔值。')
+  }
   const adapter = SEND_ADAPTERS.get(config?.sendAdapter === undefined ? 'classic' : config.sendAdapter)
   if (!adapter) throw new Error('taskRouting.sendAdapter 只能为 classic 或 lzlrt。')
   const sendKeys = new Set([adapter.field, 'message', 'mode'])
@@ -38,6 +42,60 @@ export function taskRouting(ctx, workspaceRoot, config) {
   const live = id => ctx.get('agents')?.get(id)
   const verifiedSession = (agent, id) => Boolean(id && agent?.session?.id === id && live(id) === agent)
 
+  // A worker can only report a persisted checkpoint to its original dispatcher.
+  // No message text, recipient, or status is supplied by the notify caller.
+  async function notify(files, record, exec) {
+    const a = record.assignment
+    const worker = exec.agent
+    if (!config.notifySupervisor || !a?.claimed_at || !a.dispatch_call_id ||
+        a.assigned_by !== supervisorSession || targets.get(a.route) !== a.owner_session ||
+        !verifiedSession(worker, a.owner_session) || record.updated_by !== a.owner_session ||
+        !['ready_for_review','blocked','waiting'].includes(record.stage)) {
+      throw new Error('仅原接单会话能向原主管回报已领取任务的验收、阻塞或等待状态。')
+    }
+    const current = await readWorkspaceTask(ctx, files, record.task_id, exec.signal)
+    if (current.record.revision !== record.revision) throw new Error('任务已更新，请读取新版本。')
+    if (current.record.notification && current.record.notification.status !== 'pending') return current.record
+    const supervisor = live(supervisorSession)
+    function available() {
+      return verifiedSession(supervisor, supervisorSession) && typeof supervisor.followup === 'function' &&
+        verifiedSession(worker, a.owner_session) &&
+        !ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(supervisorSession)
+    }
+    let ready = available()
+    if (ready) {
+      try { await workspaceFiles(ctx, workspaceRoot, { ...exec, agent: supervisor }) }
+      catch { exec.signal.throwIfAborted(); ready = false }
+    }
+    const id = randomUUID()
+    const notice = { revision: record.revision, status: ready ? 'attempted' : 'pending',
+      message_id: id, at: new Date().toISOString() }
+    const reserved = { ...current.record, notification: notice }
+    await writeWorkspaceTask(ctx, current.target, reserved,
+      { kind: 'replaceIfVersion', version: current.stat.version }, exec)
+    if (!ready) return reserved
+    const saved = await readWorkspaceTask(ctx, files, record.task_id, exec.signal)
+    if (saved.record.notification?.message_id !== id) throw new Error('回执已变化，请读取原任务。')
+    const result = record.checkpoint?.stage === record.stage ? record.checkpoint.criterion_result : undefined
+    const label = record.stage === 'blocked' ? '受阻' : record.stage === 'waiting' ? '等待条件' :
+      result === 'met' ? '已提交验收，执行人自检通过' : result === 'not_met' ? '已提交验收，执行人自检未通过' : '待验收'
+    const text = '工作区任务回执 ' + record.task_id + '，版本 ' + record.revision +
+      '，执行角色 ' + a.route + '，' + label + '。请用 workspace_task read 核对原单、证据和下一步。'
+    const message = Object.freeze({ id, role: 'user',
+      source: Object.freeze({ kind: 'agent-message', form: 'relay', senderSessionId: a.owner_session }),
+      content: Object.freeze([Object.freeze({ type: 'text', text })]) })
+    let status = 'pending'
+    if (available() && !exec.signal.aborted) {
+      // An exception may follow inbox insertion. Never resend an uncertain attempt.
+      try { await supervisor.followup(message); status = 'queued' }
+      catch { status = 'unknown' }
+    }
+    const complete = { ...reserved, notification: { ...notice, status } }
+    await writeWorkspaceTask(ctx, current.target, complete,
+      { kind: 'replaceIfVersion', version: saved.stat.version }, exec)
+    return complete
+  }
+
   function assignableOwner(agent, route) {
     if (!verifiedSession(agent, supervisorSession)) throw new Error('固定派单由配置的 Supervisor 会话发起。')
     const owner = targets.get(route)
@@ -52,6 +110,7 @@ export function taskRouting(ctx, workspaceRoot, config) {
 
   return {
     keys: [...targets.keys()],
+    notify: config.notifySupervisor ? notify : undefined,
     sendField: adapter.field,
     executionDenial(exec) {
       const trialExecution = exec.name === 'workspace_comfy_trial'

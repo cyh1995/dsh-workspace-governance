@@ -149,10 +149,10 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
     name: 'workspace_task',
     description: '按任务 ID 保存或恢复进度。重要任务可启用 review_required。用 required_reads 登记已授权的必读文件，普通 read 的实际结果用于核对。续接时用 bind 绑定当前回合。',
     properties: {
-      action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : [])] },
+      action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : []), ...(routing?.notify ? ['notify'] : [])] },
       ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'start 或 assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },
-      revision: { type: 'integer', minimum: 1, description: '更新时提供上次读到的版本' },
+      revision: { type: 'integer', minimum: 1, description: 'claim、assign、update、bind、notify 均须传原单 read 返回的最新 revision，不是消息里的指令版本' },
       subject: { type: 'string', description: '新任务的确切对象' },
       goal: { type: 'string', description: '新任务目标' },
       stop: { type: 'string', description: '新任务从用户指令中核对的停点' },
@@ -206,8 +206,15 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         target = existing.target
         prior = existing.record
         if (args.action === 'read') return readReceipt(files, prior, signal)
+        if (args.revision === undefined) throw new Error('请先用 workspace_task read 读取原单，再传最新 revision。')
         if (prior.revision !== args.revision) throw new Error('任务已更新，请先读取新版本。')
         intent = { kind: 'replaceIfVersion', version: existing.stat.version }
+      }
+      if (args.action === 'notify') {
+        if (!routing?.notify || Object.keys(args).some(key => !['action', 'task_id', 'revision'].includes(key))) {
+          throw new Error('任务通知未启用或参数不符。仅传原任务 ID 和当前版本。')
+        }
+        return routing.notify(files, prior, exec)
       }
       if (args.action === 'assign' || args.action === 'claim') {
         if (!routing) throw new Error('当前 profile 未配置固定派单。')
@@ -279,6 +286,13 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         return routing.assignmentReceipt('assign', assigned)
       }
       await writeWorkspaceTask(ctx, target, record, intent, exec)
+      if (routing?.notify && record.assignment?.claimed_at && CHECKPOINT_STAGES.has(stage)) {
+        try { return await routing.notify(files, record, exec) }
+        catch {
+          signal.throwIfAborted()
+          return { ...record, notification_error: '任务已写入。通知状态待核实，先 read 原单，不重复 update。' }
+        }
+      }
       return record
     },
   })

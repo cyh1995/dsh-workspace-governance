@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.5
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.6
 ```
 
-`v0.4.5` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.6` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -55,6 +55,8 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
     taskRouting:
       # 使用 @lzlrt/dsh-cross-session 时取消下一行注释
       # sendAdapter: lzlrt
+      # 启用固定任务回执时取消下一行注释
+      # notifySupervisor: true
       # 只有主管另有只读 Git 入口时再把通用 shell 列为执行角色专用。
       # workerOnlyTools: [pwsh]
       supervisorSession: '<派单会话 ID>'
@@ -68,13 +70,17 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 
 1. 主管为已获交办的新任务用 `workspace_task start` 登记目标、停点和 `route`。登记与指定执行人在同一次写入完成，并返回派单参数。已有任务用 `assign` 配合当前 `revision`，并可读取它已有的执行人。
 2. 使用返回的 `dispatch` 参数调用 `session_send`。仅匹配已配置会话、任务版本和排队参数的首次投递，才按固定路由处理。插件在投递前记录尝试的调用 ID。
-3. 指定接收会话用 `read` 核对原任务，再用 `claim` 领取。需确认投递时，沿任务 ID 核对原尝试和领取回执。
+3. 指定接收会话用 `read` 核对原任务，再用 `claim` 携带 read 返回的最新 revision 领取。投递时版本会递增，消息中的指令版本不能替代当前 revision。需确认投递时，沿任务 ID 核对原尝试和领取回执。
 
 ### 交付与通知
 
 固定派单使用原任务台账交付。主管创建验收任务时设置 `review_required: true` 并填写 `acceptance`。执行会话领取后按最新版本 update，验收完成写 `ready_for_review`，在 checkpoint 填写与 subject 相同的范围、观察、criterion_checked、实际结论 met 或 not_met 及原始证据。任务本身需要输入或许可时才据实记录阻塞。聊天通知失败不改变验收结果。
 
-主管续接、查询和收尾时按任务 ID 调用 read。已领取且待验收的任务会返回当前版本的 `receipt_check.evidence`。matched 表示证据文件摘要一致，changed 表示内容变化，missing 表示缺少审核记录，unreadable 表示当前无法读取。摘要一致仍需核对实际结论、范围、跳过项和验收条件。读取不写回台账，不自动唤醒主管。
+主管续接、查询和收尾时按任务 ID 调用 read。已领取且待验收的任务会返回当前版本的 `receipt_check.evidence`。matched 表示证据文件摘要一致，changed 表示内容变化，missing 表示缺少审核记录，unreadable 表示当前无法读取。摘要一致仍需核对实际结论、范围、跳过项和验收条件。读取不写回台账。
+
+启用 `taskRouting.notifySupervisor: true` 后，原执行会话提交 ready_for_review、blocked 或 waiting 时，插件把本次任务号、版本、角色和状态排入原主管的下一轮。在线但空闲的主管会被唤醒，忙碌时不插队。消息标注为 agent-message，不提供自由正文或改派目标。仅限已派发、已领取且路由仍匹配的原单。普通会话消息仍按原审批规则处理。
+
+在原单 read 检查 notification。queued 只说明已入队，主管收到后应 read 核对版本、证据并汇总。若主管离线或工作区不匹配则保存 pending。主管恢复后，原执行人可用 `workspace_task` 的 notify 动作，传原 task_id 和最新 revision 补发。升级前已交付的旧单也可这样通知。相同版本不会重复投递，attempted 或 unknown 先查收件记录。不要为重发而重复 update。默认关闭，不扫描或群发历史任务。
 
 使用 lzlrt 时，单独授权的 session_reply 使用 to 和 text，to 取在线会话真实 ID。短别名不能用于审批。回信会插队，仍需宿主单次审批。派单附带的回信提示不构成许可。
 
