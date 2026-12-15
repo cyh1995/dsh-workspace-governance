@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.1
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.2
 ```
 
-`v0.4.1` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.2` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -105,3 +105,27 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 ## 相关插件
 
 [DSH Turn Recovery](https://github.com/cyh1995/dsh-turn-recovery) 提供回合收尾诊断和按会话隔离的续跑提示。相关上游讨论见 [#8594](https://github.com/deepseek-ai/deepseek-harness/discussions/8594) 和 [#5583](https://github.com/deepseek-ai/deepseek-harness/discussions/5583)。
+
+### 单账户图片批次授权（可选）
+
+从 v0.4.2 起可在已有固定派单配置中增加 `imagePermitRoute: picture`，与 `taskRouting` 同级。这里的 picture 是 routes 中已有的执行角色键。默认不开启。需要配套的 image_production/v1 计划、批次审核依据和支持会话事件的宿主。
+
+```yaml
+- id: comfy-workspace-governance
+  config:
+    mode: prompt
+    workspaceRoot: 'D:/projects/example-workspace'
+    crossSessionApproval: true
+    imagePermitRoute: picture
+    taskRouting:
+      supervisorSession: '<主管会话 ID>'
+      routes:
+        picture: '<图片会话 ID>'
+```
+
+1. 图片执行人准备好计划。主管调用 `workspace_image_permit`，传 `action=preview` 和 `run_id`。向用户完整展示批次、角色分布、遗漏项、时限和每人上限。
+2. 主管收到用户直接发送的确认语后，以同一个 run_id 调用 issue。只接收当前主管会话的 user/message 事件。可直接发送 preview 返回的 confirmation（批准图片生产、批次号、12 位摘要，空格分隔），或在预览后 15 分钟内按 phrase 回复，例如「本批生产90张，跑6小时」。数字取预览值，逗号用全角。后一种也接受「今晚生产90张，跑6小时」。时间从消息发出时计算，不会自动设置定时任务。首条普通想法、模糊指令和转发不能授权。
+3. 指定图片会话以同一 run_id 调用 claim。两个动作分别只创建一次 user-grant.json 和 approval.json，位于 runtime/image_runs 的该批次目录。工具不收模型提供的签名、用户原话或授权时长。工具本身不发送消息、不启 GPU，不自动清除停线。
+4. 主管不能通过此工具领取或通过常见直接命令代跑。真正执行仍由图片会话调用配套工作区入口，受配方、停线、账本和批次许可约束。需要终止在途工作请使用项目停线流程。普通聊天消息不撤销已落盘的授权。
+
+同账户仍有共享文件权限。此功能减少误操作，不能防止有权改写工作区的人伪造文件或绕开入口。运行记录含用户原话和会话标识，不要提交到公开仓库。

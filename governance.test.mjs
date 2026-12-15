@@ -57,7 +57,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     async writeText(path, body, intent, signal, policy) {
       signal.throwIfAborted()
       assert.equal(policy.mode, 'workspace-write')
-      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/tasks/'))
+      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
       const old = files.get(path)
       if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
       else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
@@ -95,7 +95,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
   })
   const run = (name, args, options) => tools.get(name).execute(args, call(name, args, options))
   const dispatchTo = (exec, next) => listeners.get('tools/execute')(exec, next)
-  return { ctx, agents, approvalCalls, call, delivered, pre, guard, dispatch, dispatchTo, run, put, files, sections, services }
+  return { ctx, listeners, agents, approvalCalls, call, delivered, pre, guard, dispatch, dispatchTo, run, put, files, sections, services }
 }
 
 test('one cross-session approval is bound to one call and actual delivery', async () => {
@@ -967,4 +967,68 @@ test('a managed task binds to the assigned session only after it claims', async 
   assert.deepEqual((await target.recovery()).remaining, ['/workspace/A.txt', '/workspace/B.txt', '/workspace/C.txt'])
   target.read('/workspace/A.txt')
   assert.equal((await target.recovery()).completed, 1)
+})
+
+function imageFixture() {
+  const f = fixture()
+  apply(f.ctx, { ...pictureRouting, imagePermitRoute:'picture' })
+  const plan = {schema:'image_production/v1',recipe:'image_v46',run_id:'run01',items:[{}],
+    global_limit:90,per_person_limit:7,hours:6,coverage:{alice:7},
+    review:{position_min_iou:0.64,incident:{sha256:'sample'},position_evidence:{sha256:'sample'}}}
+  const dir='runtime/image_runs/run01/'
+  f.put(dir+'plan.json',plan)
+  const send = (text, kind='user', time=Date.now(), from='source') =>
+    f.listeners.get('session/event')(f.agents.get(from).session, {type:'user/message',time,seq:15,
+      data:{source:{kind},content:[{type:'text',text}]}})
+  const run = (action,from='source') => f.run('workspace_image_permit',{action,run_id:'run01'},{from})
+  return {...f,plan,dir,send,run}
+}
+
+test('direct approval binds grant to plan and only the routed worker claims once', async () => {
+  const f=imageFixture()
+  const p=await f.run('preview')
+  f.send(p.phrase)
+  f.send('context','runtime-context')
+  assert.equal((await f.run('issue')).status,'issued')
+  await assert.rejects(f.run('issue'))
+  await assert.rejects(f.run('claim'))
+  assert.equal((await f.run('claim','target')).status,'claimed')
+  await assert.rejects(f.run('claim','target'))
+  assert.equal(f.approvalCalls.length,0)
+})
+
+test('cannot use indirect, expired, cancelled, negative or wrong-session instructions', async () => {
+  const f=imageFixture()
+  const p=await f.run('preview')
+  for (const args of [[p.phrase,'agent-message'],[p.confirmation,'agent-message'],['继续'],
+    ['不要'+p.confirmation],[p.confirmation,'user',Date.now()-1000000],
+    [p.confirmation,'user',Date.now(),'target'],[p.phrase]]) {
+    f.send(...args)
+    await assert.rejects(f.run('issue'))
+  }
+  f.send(p.confirmation)
+  f.send('停止生产')
+  await assert.rejects(f.run('issue'))
+})
+
+test('approval and claim cannot cross a changed plan', async () => {
+  const f=imageFixture()
+  const p=await f.run('preview')
+  f.send(p.confirmation)
+  f.put(f.dir+'plan.json',{...f.plan,hours:8})
+  await assert.rejects(f.run('issue'))
+  const q=await f.run('preview')
+  f.send(q.confirmation)
+  await f.run('issue')
+  f.put(f.dir+'plan.json',f.plan)
+  await assert.rejects(f.run('claim','target'))
+})
+
+test('supervisor cannot run common direct production commands', () => {
+  const f=imageFixture()
+  for (const command of ['python tools/image_run.py execute --run-id x','python tools/night_chain.py --run-id x']) {
+    assert.equal(f.guard(f.call('shell',{command})).info.code,'IMAGE_WORKER_ONLY')
+    assert.equal(f.guard(f.call('shell',{command},{from:'target'})),undefined)
+  }
+  assert.equal(f.guard(f.call('shell',{command:'python tools/image_run.py status --run-id x'})),undefined)
 })
