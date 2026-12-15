@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.4
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.5
 ```
 
-`v0.4.4` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.5` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -69,6 +69,14 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 1. 主管为已获交办的新任务用 `workspace_task start` 登记目标、停点和 `route`。登记与指定执行人在同一次写入完成，并返回派单参数。已有任务用 `assign` 配合当前 `revision`，并可读取它已有的执行人。
 2. 使用返回的 `dispatch` 参数调用 `session_send`。仅匹配已配置会话、任务版本和排队参数的首次投递，才按固定路由处理。插件在投递前记录尝试的调用 ID。
 3. 指定接收会话用 `read` 核对原任务，再用 `claim` 领取。需确认投递时，沿任务 ID 核对原尝试和领取回执。
+
+### 交付与通知
+
+固定派单使用原任务台账交付。主管创建验收任务时设置 `review_required: true` 并填写 `acceptance`。执行会话领取后按最新版本 update，验收完成写 `ready_for_review`，在 checkpoint 填写与 subject 相同的范围、观察、criterion_checked、实际结论 met 或 not_met 及原始证据。任务本身需要输入或许可时才据实记录阻塞。聊天通知失败不改变验收结果。
+
+主管续接、查询和收尾时按任务 ID 调用 read。已领取且待验收的任务会返回当前版本的 `receipt_check.evidence`。matched 表示证据文件摘要一致，changed 表示内容变化，missing 表示缺少审核记录，unreadable 表示当前无法读取。摘要一致仍需核对实际结论、范围、跳过项和验收条件。读取不写回台账，不自动唤醒主管。
+
+使用 lzlrt 时，单独授权的 session_reply 使用 to 和 text，to 取在线会话真实 ID。短别名不能用于审批。回信会插队，仍需宿主单次审批。派单附带的回信提示不构成许可。
 
 多个会话可共用一个 profile。任务版本、指定接收者和审批回执用于约束各自的操作。跨任务的消息和不在固定路由内的操作按其实际工具权限处理。
 

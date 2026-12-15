@@ -56,7 +56,12 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     let targetId
     if (SEND_TOOLS.has(name)) {
       const native = name === NATIVE_SEND_TOOL
-      const { session, session_id: nativeSession, message, mode, force_insert: force } = args ?? {}
+      const reply = name === 'session_reply' && taskRouting?.sendField === 'session_id'
+      if (reply && Object.keys(args ?? {}).some(key => key !== 'to' && key !== 'text')) {
+        return deny(exec, 'lzlrt 回复只接受 to 和 text，不能混用投递参数。')
+      }
+      const { session, session_id: nativeSession, mode, force_insert: force } = args ?? {}
+      const message = reply ? args?.text : args?.message
       if (args && Object.hasOwn(args, 'session') && Object.hasOwn(args, 'session_id')) {
         return deny(exec, '发送目标字段冲突，不可同时传 session 和 session_id。')
       }
@@ -64,7 +69,10 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
       if (name === 'session_send' && (useSessionId ? session !== undefined : nativeSession !== undefined)) {
         return deny(exec, '目标字段不符合 taskRouting.sendAdapter。请核对插件版本和原始 dispatch 参数。')
       }
-      const id = native || useSessionId ? nativeSession : session
+      const id = reply ? args?.to : (native || useSessionId ? nativeSession : session)
+      if (reply && typeof id === 'string' && id.startsWith('cs_')) {
+        return deny(exec, '回复审批需要在线会话的真实 ID。任务交付请更新 workspace_task，无需回信。')
+      }
       if (typeof id !== 'string' || id !== id.trim() || !id || id === caller.session.id ||
           typeof message !== 'string' || !message.trim()) {
         return deny(exec, '发送需要指定另一会话的确切 ID 和消息正文。先用 session_list 核对。')
@@ -74,7 +82,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
         return deny(exec, '目标会话需已打开。请核对 session_list 中的确切 ID 后再发送。')
       }
       targetId = id
-      const delivery = native ? 'native' : force === true ? 'force_insert' : (useSessionId ? (mode === 'followup' ? 'followup' : 'steer') : (mode ?? 'queue'))
+      const delivery = reply ? 'steer' : native ? 'native' : force === true ? 'force_insert' : (useSessionId ? (mode === 'followup' ? 'followup' : 'steer') : (mode ?? 'queue'))
       detail = `${name} → ${id} (${delivery})`
     }
     if (taskRouting?.isDispatch(name, args)) {

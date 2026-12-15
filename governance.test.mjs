@@ -1102,3 +1102,51 @@ test('lzlrt free text requires approval and mismatched adapter fields fail close
   assert.equal((await classic.pre(classic.call('session_send',args))).kind,'deny')
   assert.throws(()=>apply(fixture().ctx,{crossSessionApproval:true,taskRouting:{...pictureRouting.taskRouting,sendAdapter:'unknown'}}),/sendAdapter/)
 })
+
+test('lzlrt replies use to/text and never inherit the task dispatch exemption', async () => {
+  for (const decision of ['allowed-once','rejected']) {
+    const f=fixture({decision})
+    apply(f.ctx,{crossSessionApproval:true,taskRouting:{...pictureRouting.taskRouting,sendAdapter:'lzlrt'}})
+    const reply=args=>f.call('session_reply',args,{from:'target'})
+    const args={to:'source',text:'接收工作区任务 example'}
+    for (const bad of [{to:'target'}, {to:'cs_12345'}, {session:'source'}, {message:'x'}, {text:''}]) {
+      assert.equal((await f.pre(reply({...args,...bad}))).kind,'deny')
+    }
+    const exec=reply(args)
+    const allowed=decision==='allowed-once'
+    assert.equal((await f.pre(exec)).kind,allowed?'allow':'deny')
+    assert.equal(f.approvalCalls.length,1)
+    assert.match(f.approvalCalls[0].reason,/source.*steer/)
+    assert.equal((await f.dispatch(exec)).isError,!allowed)
+    assert.equal((await f.dispatch(exec)).isError,true)
+  }
+})
+
+test('routed QA submits through task storage even when chat is unavailable',async()=>{
+  const f=fixture()
+  delete f.services.approval
+  apply(f.ctx,pictureRouting)
+  const task=await assignedPicture(f)
+  const send=f.call('session_send',task.dispatch)
+  assert.equal((await f.pre(send)).kind,'allow')
+  assert.equal((await f.dispatch(send)).isError,false)
+  const read=()=>f.run('workspace_task',{action:'read',task_id:task.task_id})
+  const worker=async args=>f.run('workspace_task',{task_id:task.task_id,revision:(await read()).revision,...args},{from:'target'})
+  await worker({action:'claim'})
+  const result={action:'update',stage:'ready_for_review',progress:'已测',next:'主管复核'}
+  await worker(result)
+  assert.equal((await read()).receipt_check.evidence,'missing')
+  const path='qa.txt'
+  f.files.set('/workspace/'+path,{body:'failed'})
+  const updated=await worker({...result,review_required:true,acceptance:'通过',
+    checkpoint:{scope:task.subject,observation:'failed',continuation:'criterion_checked',criterion_result:'not_met',
+      evidence:[{path,line:1,excerpt:'failed'}]}})
+  assert.equal((await read()).receipt_check.evidence,'matched')
+  assert.equal((await read()).checkpoint.criterion_result,'not_met')
+  f.files.set('/workspace/'+path,{body:'modified'})
+  assert.equal((await read()).receipt_check.evidence,'changed')
+  f.files.delete('/workspace/'+path)
+  assert.equal((await read()).receipt_check.evidence,'unreadable')
+  assert.equal((await read()).revision,updated.revision)
+  assert.equal(f.delivered.length,1)
+})

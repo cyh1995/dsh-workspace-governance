@@ -120,6 +120,30 @@ async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
     ...(stage === 'ready_for_review' ? { criterion_result } : {}) }
 }
 
+// Recheck the worker's evidence when the supervisor reads the handoff.
+// Never persist the observation or promote the task to accepted.
+async function readReceipt(files, record, signal) {
+  if (!record.assignment?.claimed_at || record.stage !== 'ready_for_review') return record
+  const refs = record.checkpoint?.evidence
+  let evidence = 'missing'
+  if (record.review_required && record.checkpoint?.stage === record.stage &&
+      Array.isArray(refs) && refs.length > 0 && refs.length <= 4) {
+    evidence = 'matched'
+    try {
+      for (const ref of refs) {
+        if ((await files.read(ref.path)).sha256 !== ref.sha256) {
+          evidence = 'changed'
+          break
+        }
+      }
+    } catch {
+      signal.throwIfAborted()
+      evidence = 'unreadable'
+    }
+  }
+  return { ...record, receipt_check: { revision: record.revision, evidence } }
+}
+
 export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial, routing) {
   return jsonTool({
     name: 'workspace_task',
@@ -181,7 +205,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         const existing = await readWorkspaceTask(ctx, files, id, signal)
         target = existing.target
         prior = existing.record
-        if (args.action === 'read') return prior
+        if (args.action === 'read') return readReceipt(files, prior, signal)
         if (prior.revision !== args.revision) throw new Error('任务已更新，请先读取新版本。')
         intent = { kind: 'replaceIfVersion', version: existing.stat.version }
       }
