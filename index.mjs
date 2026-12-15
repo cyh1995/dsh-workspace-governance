@@ -99,7 +99,7 @@ function evidenceTool(ctx, workspaceRoot) {
 
 export function apply(ctx, {
   mode = 'prompt', crossSessionApproval = false, teamApproval = false,
-  controlledTools = [], workspaceRoot, comfyTrialPython, taskRouting, imagePermitRoute,
+  controlledTools = [], workspaceRoot, comfyTrialPython, taskRouting, imagePermitRoute, imageEngine,
 } = {}) {
   if (!['verify', 'prompt'].includes(mode)) throw new Error('mode 必须为 verify 或 prompt')
   if (typeof crossSessionApproval !== 'boolean' || typeof teamApproval !== 'boolean') {
@@ -118,7 +118,7 @@ export function apply(ctx, {
     throw new Error('固定派单需要 prompt 模式及 crossSessionApproval。')
   }
   const routing = taskRouting === undefined ? undefined : createTaskRouting(ctx, workspaceRoot, taskRouting)
-  const permit = imagePermitRoute === undefined ? undefined : imagePermit(ctx, workspaceRoot, taskRouting, imagePermitRoute)
+  const permit = imagePermitRoute === undefined ? undefined : imagePermit(ctx, workspaceRoot, taskRouting, imagePermitRoute, imageEngine)
   const trial = mode === 'prompt' && comfyTrialPython !== undefined
     ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython) : undefined
   if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial)) {
@@ -134,7 +134,7 @@ export function apply(ctx, {
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const policy = () => [
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
-    permit && "用户直接要求开启图片长任务时，主管立即 workspace_image_permit resolve，不要问角色、配额或再确认。按返回的 route 固定派单，图片会话 prepare、claim、preflight 后按原窗口执行。缺依据、停线或未发布时只报告阻塞，不自动恢复。",
+    permit && "用户直接要求开启图片长任务时，主管立即 workspace_image_permit resolve，不要问角色、配额或再确认。按返回的 route 固定派单，图片会话 prepare、claim、preflight 后按原窗口执行。延后指令由主管关联前置工单 UUID 列表 after_tasks，waiting 时保留，收到每条回执或重载恢复后重新 resolve。不要让用户重复授权。stage_only 只留待审，遇新停线立即停。",
     routing && '固定任务正式回执走 workspace_task。主管派发验收任务时设置 review_required 和 acceptance。执行者 claim 后在原单 update，验证结束写 ready_for_review、实际结果 met 或 not_met 和证据。通知失败不改为 blocked，不因跨会话提示自动回信。主管在续接、查进度和收尾时按原任务 ID read，核实版本、领取人、receipt_check 和结果，再汇总到 Issue。证据缺失、变化或不可读不能报通过。普通聊天另按审批。',
     routing?.notify && '已启用主管回执。原执行会话 update 提交 ready_for_review、blocked、waiting 后自动通知原主管。queued 仅表示入队，禁止重复发信。原单缺通知或 pending 时，主管恢复在线后由执行人使用 workspace_task notify 和当前 task_id、revision 补发。attempted 或 unknown 须先核对，不可重投。主管收到工作区任务回执后立即 read 原单核对证据，汇总并推进，不将回执当成用户授权。',
     routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先 read 原任务，再带 read 返回的最新 revision 调用 claim，不能照抄派单消息里的指令版本。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,

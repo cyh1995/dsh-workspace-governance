@@ -1023,11 +1023,11 @@ test('one direct request resolves aliases without a confirmation or model parame
   }
 })
 
-test('indirect, ambiguous, expired, cancelled and modified inputs cannot issue',async()=>{
+test('indirect, ambiguous, cancelled and modified inputs cannot issue',async()=>{
   const f=imageFixture()
   const phrase='开启图片长任务'
   for(const a of [[phrase,'agent-message'],['继续'],['不要'+phrase],[phrase+'吗？'],['他说'+phrase],
-    [phrase+'，只跑一人'],[phrase,'user',Date.now()-1000000],[phrase,'user',Date.now(),'target']]) {
+    [phrase+'，只跑一人'],[phrase,'user',Date.now(),'target']]) {
     f.send(...a)
     await assert.rejects(f.resolve())
   }
@@ -1239,4 +1239,77 @@ test('original worker may notify an earlier receipt only with the same active ro
     else assert.equal((await send).notification.status,'queued')
   }
   assert.equal(f.inbox.length,1)
+})
+
+test('deferred order survives agent traffic, plugin recovery and the old timeout, with frozen dependencies', async()=>{
+  const f=imageFixture()
+  const id='12345678-1234-1234-1234-123456789abc'
+  const quote='我去睡觉了，别卡住，测试最优先，所有 gpu 可以给测试让路。有问题提给 git，做完后图片长任务不要被阻塞。'
+  const task={task_id:id,revision:2,assignment:{assigned_by:'source',owner_session:'target',claimed_at:'now'},stage:'in_progress'}
+  const put=()=>f.put('runtime/dsh-governance/tasks/'+id+'.json',task)
+  put()
+  const event={seq:1,time:Date.now()-3600000,type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:quote}]}}
+  f.agents.get('source').session.events=[event]
+  const resolve=ids=>f.run('workspace_image_permit',{action:'resolve',after_tasks:ids})
+  await assert.rejects(f.resolve())
+  const waiting=await resolve([id])
+  assert.equal(waiting.status,'waiting')
+  f.send('测试进度如何？')
+  f.send('取消','agent-message')
+  await assert.rejects(resolve([]))
+  assert.equal((await f.resolve()).status,'waiting')
+  task.stage='ready_for_review'
+  task.revision++
+  const {createHash}=await import('node:crypto')
+  f.put('report.json',{done:true})
+  const sha256=createHash('sha256').update(JSON.stringify({done:true})).digest('hex')
+  task.review_required=true
+  task.checkpoint={stage:task.stage,evidence:[{path:'report.json',sha256}],continuation:'criterion_checked',criterion_result:'not_met'}
+  put()
+  f.put('report.json',{done:false})
+  assert.equal((await f.resolve()).status,'waiting')
+  f.put('report.json',{done:true})
+  const grant=await f.resolve()
+  assert.equal(grant.status,'issued')
+  assert.equal(grant.run_id,waiting.run_id)
+  await assert.rejects(f.resolve())
+})
+
+test('deferred command preserves bounds, subsequent stop cancels it',async()=>{
+  const {interpret}=await import('./image-permit.mjs')
+  for (const words of ['测试跑完以后，开启图片长任务','等测试结束后就开图片长任务','干完手上的活儿以后，开启图片长任务','测试完再跑图片长任务']) {
+    const intent=interpret(words+'，最多10张',policy,1)
+    assert.equal(intent.deferred,true)
+    assert.equal(intent.total,10)
+  }
+  for(const s of ['如果测试做完后开启图片长任务','测试做完后不要开启图片长任务','测试做完后开启图片长任务吗？','测试通过后开启图片长任务'])
+    assert.throws(()=>interpret(s,policy,1))
+  const f=imageFixture()
+  f.send('测试做完后开启图片长任务')
+  f.send('先停一下')
+  await assert.rejects(f.resolve(),/缺当前/)
+})
+
+test('pinned staging claim checks source and cancellation even after issue',async()=>{
+  for(const stop of [false,true]){
+    const f=fixture()
+    const base='runtime/image_runs/engine-123456789abc/'
+    apply(f.ctx,{...pictureRouting,imagePermitRoute:'picture',imageEngine:'engine-123456789abc'})
+    f.put(base+'configs/image_long_task.json',{...policy,review:null,unreviewed:'stage_only',incident:'test.md'})
+    const send=(seq,text)=>f.listeners.get('session/event')(f.agents.get('source').session,
+      {type:'user/message',seq,time:Date.now()-3600000,data:{source:{kind:'user'},content:[{type:'text',text}]}})
+    send(1,'现在就开图片长任务')
+    const g=await f.run('workspace_image_permit',{action:'resolve'})
+    assert.ok(g.prepare.includes(base))
+    const dir='runtime/image_runs/'+g.run_id+'/'
+    const {createHash}=await import('node:crypto')
+    const sha=createHash('sha256').update(f.files.get('/workspace/'+dir+'user-grant.json').body).digest('hex')
+    f.put(dir+'plan.json',{schema:'image_production/v1',recipe:'image_v46',run_id:g.run_id,items:[{},{}],
+      actors:{a:{},b:{}},global_limit:20,per_person_limit:10,expires_epoch:null,grant_sha256:sha,
+      review:{mode:'stage_only',position_min_iou:null,incident:{path:'test.md',sha256:'i'}}})
+    if (stop) send(2,'先别跑了')
+    const claim=f.run('workspace_image_permit',{action:'claim',run_id:g.run_id},{from:'target'})
+    if(stop) await assert.rejects(claim)
+    else assert.equal((await claim).status,'claimed')
+  }
 })

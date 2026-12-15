@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.6
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.7
 ```
 
-`v0.4.6` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.7` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -145,8 +145,11 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 
 配置前，两个会话分别调用 `workspace_session_identity`，无需参数或预先配置路由。将各自宿主返回的 session_id 填入对应位置，勿用聊天别名、历史记录或通配符。保留原有插件路径。配置后，两端分别检查 registered、workspace 和 image_pair_live 均为 true，role 分别为 supervisor 和指定角色。这只证明绑定和在线状态，仍须核实实际投递。
 
-用户直接要求“开启图片长任务”时，主管在 15 分钟内调用 `workspace_image_permit` 的 resolve，仅传 action。它从当前会话直接用户事件读取原话，按工作区 configs/image_long_task.json 解析同义说法，不需要用户回复固定口令。转述、讨论、单独说继续或未识别的附加限制不派发。普通启动使用合格多人一轮，不自动加时限。
+直接说“开启图片长任务”即可，也可以说“等测试跑完以后，开启图片长任务”。没有默认 15 分钟倒计时，无关消息不会清掉任务。明确的张数和截止时间仍然有效。工具只取主管会话中的用户原始事件，不能用转述代签。解析范围有限，未支持的限制、假设和问句不作为新授权。
 
-主管按返回的 route 和 run_id 使用固定任务派单。图片会话执行返回的 prepare，按 run_id 调用 claim。新凭据采用 v2，计划、配置、原始授权和领取记录相互绑定。缺审核依据或停线时禁止生产。工具本身不启动服务、发送消息、撤销已签发授权或解除停线。停止在途作业使用项目停线流程。
+1. 主管调用 `workspace_image_permit` 的 resolve。延后任务由主管给 after_tasks 填已分派的前置工单 UUID 列表。首次登记固定列表，用户不用提供编号。
+2. waiting 时不占用 GPU。收到工单回执或重载后，主管再次 resolve。恢复依赖原会话仍可读取用户事件。所有前置单已完成检查且引用文件哈希吻合才签发一次。测试结论为负也算做完，等待及阻塞不算。要求“通过后”不按“做完后”处理。
+3. 主管按返回的 route 和 run_id 派单。执行会话 prepare 后 claim，重新核对前置版本和证据，再按配套入口预检并执行。stage_only 仅保留待复核产物。独立检出可在 imagePermitRoute 同级配置 imageEngine，值为 runtime/image_runs 下的 engine- 加十二位小写提交摘要。
+4. 工具不自行唤醒会话、启动 GPU、发送消息或清除停线。取消会阻止尚未领取的任务，已领取或运行中的任务使用项目停线流程。
 
 同账户仍有共享文件权限，不能防止有权改写工作区的人伪造文件或绕开入口。运行记录含用户原话和会话标识，请勿提交。

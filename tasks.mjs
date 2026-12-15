@@ -122,7 +122,7 @@ async function checkTaskCheckpoint(files, subject, stage, checkpoint) {
 
 // Recheck the worker's evidence when the supervisor reads the handoff.
 // Never persist the observation or promote the task to accepted.
-async function readReceipt(files, record, signal) {
+export async function readReceipt(files, record, signal) {
   if (!record.assignment?.claimed_at || record.stage !== 'ready_for_review') return record
   const refs = record.checkpoint?.evidence
   let evidence = 'missing'
