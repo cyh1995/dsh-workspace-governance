@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { imagePermit, sessionIdentity } from './image-permit.mjs'
 import { isAbsolute } from 'node:path'
 import { comfyTrialTool } from './comfy-trial.mjs'
@@ -141,10 +142,26 @@ export function apply(ctx, {
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')
+  let lastSection = null
+  const renderSection = () => {
+    const text = policy()
+    lastSection = Object.freeze({
+      rules_version: text.match(/^项目规则 RULES_VERSION=([\w.-]+)/u)?.[1] ?? null,
+      section_sha256: createHash('sha256').update(text).digest('hex'),
+      rendered_at: new Date().toISOString(),
+    })
+    return text
+  }
+  const diagnostics = () => ({
+    plugin_version: '0.4.8', mode, image_engine: imageEngine ?? null,
+    image_permit: !!permit, notify_supervisor: !!routing?.notify,
+    routes: routing?.keys?.slice() ?? [], last_section: lastSection,
+    scope: 'plugin_instance', session_prompt_confirmed: false,
+  })
   ctx.systemPrompt.section({
     name: 'comfy-workspace:evidence-policy',
     order: 10210,
-    text: mode === 'verify' ? `${policy()}\n${REVIEW_ONLY}` : policy,
+    text: mode === 'verify' ? `${policy()}\n${REVIEW_ONLY}` : renderSection,
   })
   ctx.tools.register(evidenceTool(ctx, workspaceRoot))
   ctx.tools.register(h3ReceiptTool(ctx, workspaceRoot))
@@ -153,7 +170,7 @@ export function apply(ctx, {
     if (workspaceRoot) ctx.provide?.('workspaceTaskRecovery', taskRecoveryService(ctx, workspaceRoot, controlledTools))
     ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing))
     ctx.tools.register(teamTool(ctx, workspaceRoot))
-    ctx.tools.register(sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute))
+    ctx.tools.register(sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute, diagnostics))
     if (permit) ctx.tools.register(permit)
     if (trial) ctx.tools.register(trial.tool)
   }

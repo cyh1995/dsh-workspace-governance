@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.7
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.8
 ```
 
-`v0.4.7` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.8` 支持 DSH `0.3.0-rc.1` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -142,6 +142,8 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
       routes:
         picture: '<图片会话 ID>'
 ```
+
+需要确认版本时，用 `workspace_session_identity` 并传 `{"details":true}`。返回插件版本、模式、路由键、主管通知状态、图片引擎名、磁盘 AGENTS.md 的版本及摘要，以及本插件实例最近生成的提示段摘要和时间。没有生成记录或无法读取时相应字段为 null。version_match 只比较规则版本号。多会话可共享同一实例，不能据此断言指定会话实际收到或遵循了提示。该项仍需该会话的宿主日志和行为回执。诊断不会发送消息、领取任务或重载插件。
 
 配置前，两个会话分别调用 `workspace_session_identity`，无需参数或预先配置路由。将各自宿主返回的 session_id 填入对应位置，勿用聊天别名、历史记录或通配符。保留原有插件路径。配置后，两端分别检查 registered、workspace 和 image_pair_live 均为 true，role 分别为 supervisor 和指定角色。这只证明绑定和在线状态，仍须核实实际投递。
 

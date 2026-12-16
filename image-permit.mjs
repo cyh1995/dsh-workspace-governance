@@ -7,22 +7,38 @@ const TOOL = 'workspace_image_permit'
 const POLICY = 'configs/image_long_task.json'
 
 
-export function sessionIdentity(ctx, root, routing, route) {
+export function sessionIdentity(ctx, root, routing, route, diagnostics) {
   return jsonTool({
     name:'workspace_session_identity', description:'只读查询本会话真实 ID 和图片路由匹配，未配置时也可用。',
-    properties:{}, required:[],
-    async execute(_, exec) {
+    properties:{details:{type:'boolean',description:'返回插件实例的提示段和工作区规则版本证据'}}, required:[],
+    async execute(args, exec) {
       const id = exec.agent?.session?.id
       if (!id) throw new Error('宿主未提供会话 ID。')
       const live = key => !!key && ctx.get('agents')?.get(key)?.session?.id === key
       const supervisor = routing?.supervisorSession
       const worker = routing?.routes?.[route]
-      let workspace = false
+      let workspace = false, files
       if (root) {
-        try { await workspaceFiles(ctx, root, exec); workspace = true }
+        try { files = await workspaceFiles(ctx, root, exec); workspace = true }
         catch { exec.signal.throwIfAborted() }
       }
-      return { session_id:id, registered:ctx.get('agents')?.get(id) === exec.agent, workspace,
+      let report
+      if (args?.details && diagnostics) {
+        report = diagnostics()
+        report.disk_rules = null
+        report.version_match = null
+        if (files) {
+          try {
+            const {content,sha256} = await files.read('AGENTS.md')
+            const version = content.slice(0,4096).match(/\bRULES_VERSION\s*=\s*([\w.-]+)/u)?.[1]
+            report.disk_rules = {version:version ?? null, sha256}
+            if (version && report.last_section?.rules_version &&
+                !['unknown','unconfigured'].includes(report.last_section.rules_version))
+              report.version_match = version === report.last_section.rules_version
+          } catch { exec.signal.throwIfAborted() }
+        }
+      }
+      return { ...(report ? {diagnostics:report} : {}), session_id:id, registered:ctx.get('agents')?.get(id) === exec.agent, workspace,
         role:id === supervisor ? 'supervisor' : id === worker ? route : null,
         image_pair_live:!!worker && worker !== supervisor && live(worker) && live(supervisor) }
     },

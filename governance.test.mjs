@@ -1313,3 +1313,23 @@ test('pinned staging claim checks source and cancellation even after issue',asyn
     else assert.equal((await claim).status,'claimed')
   }
 })
+
+test('diagnostics separate an instance prompt render from the current rules file and session delivery', async()=>{
+  const a=imageFixture(), b=imageFixture()
+  const inspect=f=>f.run('workspace_session_identity',{details:true})
+  assert.equal((await inspect(a)).diagnostics.last_section,null)
+  const prompt=a.sections[0].text()
+  const {createHash}=await import('node:crypto')
+  const {readFileSync}=await import('node:fs')
+  const pkg=JSON.parse(readFileSync(new URL('./package.json',import.meta.url)))
+  a.put('AGENTS.md','RULES_VERSION=2026-01-01.1')
+  const d=(await inspect(a)).diagnostics
+  assert.equal(d.plugin_version,pkg.version)
+  assert.equal(d.session_prompt_confirmed,false)
+  assert.equal(d.version_match,true)
+  assert.equal(d.last_section.section_sha256,createHash('sha256').update(prompt).digest('hex'))
+  a.put('AGENTS.md','RULES_VERSION=2026-12-16.1')
+  assert.equal((await inspect(a)).diagnostics.version_match,false)
+  assert.equal((await inspect(b)).diagnostics.last_section,null)
+  assert.equal((await inspect(b)).diagnostics.disk_rules,null)
+})
