@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.5
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.6
 ```
 
-`v0.5.0-issue-queue.5` 是支持 DSH `0.3.0-rc.1` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.0-issue-queue.6` 是支持 DSH `0.3.0-rc.1` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -128,6 +128,7 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
     githubQueue:
       repository: 'owner/repository'
       issueLabel: 'dsh:queue-pilot'
+      autoClaimWorkers: []  # 默认只接受派发
       tokenEnv: 'DSH_GITHUB_ISSUES_TOKEN'
       approverIds: [123456] # 换成可信人工 GitHub 账号的数字 ID
       supervisorSession: '<验收和协调会话 ID>'
@@ -156,6 +157,15 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
 
 新写回的回执根据宿主会话记录署名，包含更新者、原领取者和工单版本。由另一会话代写 GitHub 时同时列出写回者。可在 `agentNames` 给已配置会话指定不同的显示名，未设置时显示会话 ID。自由备注单独引用。GitHub 显示的账号对应实际写回所用的凭据。
 
+### 哪些会话能主动领单
+
+`routes` 决定会话负责的线路，`githubQueue.autoClaimWorkers` 单独列出允许自领的会话 ID。缺省或空数组时无人可以主动领新单。主管不能加入。只允许 A 自领时填写 `autoClaimWorkers: ['<图片会话 A>']`。B 即使在同一线路，也不能通过 `claim` 绕过 `poll`。原有 `workspace_task` 定向派发仍走原流程。只读试点须使用专用会话，勿复用日常接单会话。
+
+- 整个工作区同时只接一张自主领取的 GitHub 工单，等待、阻塞和待验都占用名额。主管验收通过 30 分钟后才允许领下一张。定向派发不占这个名额。
+- 名额记录在 `runtime/dsh-governance/issue-slot.json`，与原任务一起保留。预留后意外中断只可重试原单，不能删记录抢占。旧版本任务没有名额记录，升级前应先核实并收口旧单。
+- 同一插件实例的同一 Worker 每五分钟最多执行一次 `poll`。重复触发直接返回 `idle`。会话不要重试、转发或向用户报告空轮询。插件重载会清空轮询计时，工作区名额和验收后冷却仍然保留。查状态使用 `resume`。
+- 灰度期间只给一个专用会话安排定时。仅在争领验收时临时列入两名测试 Worker。停用自领时清空名单并停用对应定时。已经领取的任务保留原执行人，另按原流程续接或处理阻塞。
+
 ### 单账号只读试点与主动领取
 
 使用独立测试 profile 和专用执行会话。两个 Worker 共用一个宿主和同一个工作区任务目录。主管不参与竞争。不要把日常执行会话填进此配置，试点会限制配置中的所有 Worker，只有读取、身份查询、队列工具和指定任务的读取、更新可用。宿主按项目设置读取范围。插件的工具检查不能代替操作系统隔离。
@@ -173,7 +183,7 @@ readOnlyPilot:
 ```
 
 1. `account` 是批准评论作者的 GitHub 数字 ID，须与读取连接一致并在 `approverIds` 内。批准评论需要原始、未编辑，内容匹配当前版本。核对 `preview` 的 `connection` 为 `same_account_read_only_pilot`、批准为 `ready`。已有原单恢复时沿用原截止时间。
-2. 两名同路线 Worker 各调用一次 `workspace_issue_queue`，参数为 `{"action":"poll"}`。仅 `claimed` 可以开始，`resume` 仅继续同一未完成任务。收到冲突时核对原记录，禁止另建或执行。其他会话已领、待验、已验或暂停均不开始工作。网络错误须保留错误原因。
+2. 争领测试时先把两名同路线 Worker 加入 `autoClaimWorkers`，再各调用一次 `workspace_issue_queue`，参数为 `{"action":"poll"}`。仅 `claimed` 可以开始，`resume` 仅继续同一未完成任务。收到冲突时核对原记录，禁止另建或执行。其他会话已领、待验、已验或暂停均不开始工作。网络错误须保留错误原因。
 3. 由获胜者读取文件并以原任务版本更新证据。验收会话按原任务检查证据后调用 `accept` 或 `return`。试点不会自动发信、提交试验或写 GitHub。全程不允许开启 `writeBack`。工作单只在本机共用文件系统中防重，不能跨主机争领。
 4. 通过手动试验后再由宿主安排限次定时唤醒。插件不会创建定时器。每次唤醒只调用一次 `poll`。暂停、关闭、移除标签、更换批准或过期后不可再推进。保留原回执用于核查。
 

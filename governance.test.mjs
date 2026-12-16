@@ -57,7 +57,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     async writeText(path, body, intent, signal, policy) {
       signal.throwIfAborted()
       assert.equal(policy.mode, 'workspace-write')
-      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
+      assert.ok(path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
       const old = files.get(path)
       if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
       else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
@@ -1347,6 +1347,7 @@ function queueFixture(t, options = {}) {
   const config = {
     repository: 'owner/workspace', tokenEnv: TOKEN_ENV, approverIds: [101],
     supervisorSession: 'source', routes: { picture: ['target', 'peer'], video: 'video' },
+    autoClaimWorkers: ['target', 'peer'],
     writeBack: options.writeBack ?? true,
     agentNames: options.agentNames,
   }
@@ -1372,6 +1373,8 @@ function queueFixture(t, options = {}) {
     assert.equal(u.origin, 'https://api.github.com')
     const m = init.method
     if (u.pathname === '/user' && m === 'GET') return Response.json(api.viewer)
+    if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53')) return Response.json(api.second)
+    if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53/comments')) return Response.json(api.secondComments ?? [])
     assert.match(u.pathname, /^\/repos\/owner\/workspace\/issues(?:\/51(?:\/(?:comments|labels).*)?)?$/u)
     if (u.pathname.endsWith('/comments') && m === 'GET') return Response.json(comments)
     if (u.pathname.endsWith('/comments') && m === 'POST') {
@@ -1426,9 +1429,9 @@ test('GitHub queue elects one claimant, persists ownership and resumes without a
   const supervisorRun = await q.pre(q.call('workspace_comfy_trial', { action: 'run' }))
   assert.equal(supervisorRun.info.code, 'SUPERVISOR_EXECUTION_DENIED')
   const claims = await Promise.allSettled([q.run('claim'), q.run('claim', 'peer')])
-  const winner = claims.find(claim => claim.status === 'fulfilled').value.task
-  assert.equal(claims.filter(claim => claim.status === 'fulfilled').length, 1)
-  assert.equal(q.files.size, 1)
+  const winner = claims.find(claim => claim.value?.status === 'claimed').value.task
+  assert.equal(claims.filter(claim => claim.value?.status === 'claimed').length, 1)
+  assert.equal([...q.files.keys()].filter(path => path.includes('/tasks/')).length, 1)
   assert.equal(q.delivered.length, 0)
   apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('resume', winner.assignment.owner_session)).task.task_id, winner.task_id)
@@ -1569,7 +1572,8 @@ test('pinned worker polls elect one winner and survive plugin reload without ano
   const q = await pilotFixture(t)
   q.agents.set('video', { id: 'video', session: { id: 'video', cwd: '/workspace' } })
   assert.equal((await q.run('preview')).connection, 'same_account_read_only_pilot')
-  for (const id of ['source', 'video']) await assert.rejects(q.run('poll', id), /执行者/)
+  await assert.rejects(q.run('poll', 'source'), /执行者/)
+  assert.equal((await q.run('poll', 'video')).reason, 'dispatch_only')
   const both = await Promise.allSettled([q.run('poll'), q.run('poll', 'peer')])
   const winners = both.filter(item => item.value?.status === 'claimed')
   assert.equal(winners.length, 1)
@@ -1579,7 +1583,7 @@ test('pinned worker polls elect one winner and survive plugin reload without ano
   apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll', peer)).reason, 'owned_by_peer')
   assert.deepEqual(await q.run('poll', owner), { status: 'resume', task: first })
-  assert.equal(q.files.size, 1)
+  assert.equal([...q.files.keys()].filter(path => path.includes('/tasks/')).length, 1)
   assert.equal(q.delivered.length + q.api.posts, 0)
   for (const name of ['shell', 'session_send', 'workspace_comfy_trial', 'workspace_image_permit', 'schedule_create']) {
     const exec = q.call(name, {}, { from: owner })
@@ -1596,12 +1600,15 @@ test('pin requires current approval and open unmodified issue even for subsequen
   const q = await pilotFixture(t)
   const { task } = await q.run('poll')
   q.issue.state = 'closed'
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'closed')
   q.issue.state = 'open'
   q.issue.title += ' changed'
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'changed')
   q.issue.title = 'Read one fixture'
   q.addComment('/dsh pause')
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'paused')
   await assert.rejects(q.run('claim'), /暂停/)
   const tool = fixture({ files: q.files })
@@ -1609,6 +1616,7 @@ test('pin requires current approval and open unmodified issue even for subsequen
   await assert.rejects(tool.run('workspace_task', { action: 'update', task_id: task.task_id, revision: 1,
     progress: 'test', next: 'test' }, { from: 'target' }), /暂停/)
   await q.authorize()
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'pilot_mismatch_or_expired')
 })
 
@@ -1635,8 +1643,79 @@ test('read-only pilot can finish local independent review without reopening or p
     criterion_result: 'met', evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] }
   const receipt = await f.run('workspace_task', { action: 'update', task_id: task.task_id, revision: 1,
     progress: 'Done', next: 'Review', stage: 'ready_for_review', checkpoint }, { from: 'target' })
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'ready_for_review')
   await q.run('accept', 'source', { revision: receipt.revision, note: 'Checked' })
+  apply(q.ctx, { githubQueue: q.config })
   assert.equal((await q.run('poll')).reason, 'accepted')
   assert.equal(q.api.posts, 0)
+})
+
+async function secondCard(q) {
+  q.api.second = { ...q.issue, number: 53 }
+  const preview = await q.run('preview', 'peer', { issue: 53 })
+  q.api.secondComments = [{ ...q.comments[0], id: 30, body: preview.ready_command }]
+}
+
+test('routes alone grant no autonomous claims, including explicit claim and direct poll', async t => {
+  const q = await pilotFixture(t)
+  delete q.config.autoClaimWorkers
+  apply(q.ctx, { githubQueue: q.config })
+  q.api.offline = true
+  for (const action of ['poll', 'claim']) assert.equal((await q.run(action)).reason, 'dispatch_only')
+  assert.equal(q.files.size, 0)
+  q.api.offline = false
+  q.config.autoClaimWorkers = ['target']
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('claim', 'peer')).reason, 'dispatch_only')
+  assert.equal((await q.run('poll')).status, 'claimed')
+  q.api.offline = true
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  for (const invalid of [['source'], ['unknown'], ['target', 'target'], 'target']) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, autoClaimWorkers: invalid } }), /autoClaimWorkers/)
+  }
+})
+
+test('simultaneous claims of different cards share one persistent slot', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const claims = await Promise.all([q.run('claim'), q.run('claim', 'peer', { issue: 53 })])
+  assert.equal(claims.filter(x => x.status === 'claimed').length, 1)
+  const other = claims.findIndex(x => x.status === 'idle')
+  assert.ok(other >= 0)
+  apply(q.ctx, { githubQueue: q.config })
+  const again = await q.run('claim', other ? 'peer' : 'target', { issue: other ? 53 : 51 })
+  assert.equal(again.reason, 'workspace_busy')
+  assert.equal(q.files.size, 2)
+})
+
+test('review occupies the slot and acceptance starts a 30 minute cooldown across reloads', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  await secondCard(q)
+  const next = () => q.run('claim', 'peer', { issue: 53 })
+  assert.equal((await next()).reason, 'workspace_busy')
+  await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await next()).reason, 'cooldown')
+  const later = Date.now() + 31 * 60_000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await next()).status, 'claimed')
+})
+
+test('a crash after reserving cannot silently free capacity for another Issue', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const original = q.ctx.fs.writeText
+  q.ctx.fs.writeText = async (...args) => {
+    if (args[0].includes('/tasks/')) throw new Error('interrupted')
+    return original(...args)
+  }
+  await assert.rejects(q.run('claim'), /interrupted/)
+  q.ctx.fs.writeText = original
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'workspace_busy')
+  assert.equal((await q.run('claim')).status, 'claimed')
 })

@@ -77,7 +77,7 @@ function safeNote(value) {
 export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config) {
   const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
     approverIds, supervisorSession, routes: configured, writeBack = false, workerOnlyTools = [],
-    agentNames = {}, readOnlyPilot: pin } = config ?? {}
+    agentNames = {}, autoClaimWorkers = [], readOnlyPilot: pin } = config ?? {}
   const routes = new Map(Object.entries(configured ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
   if (!workspaceRoot || typeof remote !== 'string' || !/^[a-z\d][\w-]{0,38}\/[\w.-]{1,100}$/iu.test(remote ?? '') ||
       ['.', '..'].includes(remote?.split('/')[1]) || !/^DSH_[A-Z\d_]{1,75}$/u.test(tokenEnv) ||
@@ -108,6 +108,12 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   const client = githubIssues(repository, tokenEnv)
   const activePublications = new Set()
   const workers = new Set([...routes.values()].flat())
+  if (!Array.isArray(autoClaimWorkers) || autoClaimWorkers.some(id => !workers.has(id)) ||
+      new Set(autoClaimWorkers).size !== autoClaimWorkers.length) {
+    throw new Error('autoClaimWorkers 只接受已登记且不重复的执行会话 ID。')
+  }
+  const autonomous = new Set(autoClaimWorkers)
+  const recentPolls = new Map()
   const restricted = new Set(workerOnlyTools)
   if (!agentNames || typeof agentNames !== 'object' || Array.isArray(agentNames)) {
     throw new Error('githubQueue.agentNames 需要会话 ID 到可读名称的映射。')
@@ -189,6 +195,40 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     }
     requireReady(record, await inspect(record.github.issue_number, exec.signal))
   }
+  // A single workspace-wide reservation. A crash between reservation and creation
+  // permits retry of that exact task only. Never infer completion from elapsed time.
+  async function reserve(files, task, exec) {
+    const path = 'runtime/dsh-governance/issue-slot.json'
+    const { signal } = exec
+    for (const part of ['runtime', 'runtime/dsh-governance', path]) {
+      if ((await ctx.fs.lstat(part, { cwd: files.cwd }, signal))?.type === 'symlink') {
+        throw new Error('自领记录不允许使用链接。')
+      }
+    }
+    const target = await files.target(path)
+    const stat = await ctx.fs.stat(target, signal)
+    if (stat) {
+      if (stat.type !== 'file' || stat.size > 1024) throw new Error('自领记录异常。')
+      const slot = JSON.parse((await files.read(path)).content)
+      if (slot.schema !== 1) throw new Error('自领记录版本异常。')
+      if (slot.task_id === task) return
+      const previous = await readWorkspaceTask(ctx, files, slot.task_id, signal, { optional: true })
+      const prior = previous?.record
+      if (!prior?.github || prior.stage !== 'accepted' || !prior.github_review?.accepted) return 'workspace_busy'
+      const accepted = Date.parse(prior.updated_at)
+      if (!Number.isFinite(accepted) || Date.now() < accepted + 30 * 60_000) return 'cooldown'
+    }
+    try {
+      await writeWorkspaceTask(ctx, target, { schema: 1, task_id: task },
+        stat ? { kind: 'replaceIfVersion', version: stat.version } : { kind: 'createIfAbsent' }, exec)
+    } catch (error) {
+      // Another worker may have reserved the slot concurrently.
+      signal.throwIfAborted()
+      const latest = await ctx.fs.stat(target, signal)
+      if (latest && latest.version !== stat?.version) return 'reservation_conflict'
+      throw error
+    }
+  }
   async function claim(files, id, exec, snapshot) {
     const { plan, approval } = snapshot
     const number = plan.issue_number
@@ -201,6 +241,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       return { status: 'already_claimed', task: found.record }
     }
     const task_id = taskId(repository, number)
+    const reason = await reserve(files, task_id, exec)
+    if (reason) return { status: 'idle', reason }
     const now = new Date().toISOString()
     const record = {
       task_id, revision: 1, subject: `GitHub #${number} ${plan.title}`, goal: plan.goal, stop: plan.stop,
@@ -316,11 +358,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     required: ['action'],
     async execute(args, exec) {
       const id = caller(exec)
+      if (['poll', 'claim'].includes(args.action) && id !== supervisorSession && !autonomous.has(id)) {
+        return { status: 'idle', reason: 'dispatch_only' }
+      }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const { signal } = exec
       if (args.action === 'poll') {
         // The timer chooses neither scope nor identity. Always re-read the pinned card.
         if (!pilot || !onRoute(id, pilot.route)) throw new Error('poll 仅供只读试点线路执行者。')
+        const last = recentPolls.get(id)
+        if (last !== undefined && Date.now() - last < 5 * 60_000) return { status: 'idle', reason: 'poll_throttled' }
+        recentPolls.set(id, Date.now())
         const snapshot = await inspect(pilot.issue, signal)
         if (snapshot.approval.state !== 'ready') return { status: 'idle', reason: snapshot.approval.state }
         const prior = (await existing(files, pilot.issue, signal))?.record
@@ -348,7 +396,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
             owner_session: record?.assignment.owner_session, task_id: record?.task_id,
             published_revision: record?.github_publication?.pending ? undefined : record?.github_publication?.revision })
         }
-        return { items }
+        return { items, can_auto_claim: autonomous.has(id) }
       }
       const number = args.issue
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('请选择确切的 GitHub Issue 编号。')
