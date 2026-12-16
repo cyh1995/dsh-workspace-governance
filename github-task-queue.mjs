@@ -1,3 +1,4 @@
+import { queuePolicy } from './queue-policy.mjs'
 import { createHash } from 'node:crypto'
 import { githubIssues, GitHubIssueError } from './github-issues.mjs'
 import { readWorkspaceTask, workspaceTaskPath, writeWorkspaceTask } from './tasks.mjs'
@@ -15,7 +16,7 @@ const STATUSES = {
   handoff: 'dsh:blocked', ready_for_review: 'dsh:review', accepted: 'dsh:done',
 }
 const STATUS_LABELS = [...new Set(Object.values(STATUSES))]
-const ACTIONS = ['list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
+const ACTIONS = ['policy', 'list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
 
 const sha = value => createHash('sha256').update(value).digest('hex')
 
@@ -113,6 +114,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     throw new Error('autoClaimWorkers 只接受已登记且不重复的执行会话 ID。')
   }
   const autonomous = new Set(autoClaimWorkers)
+  const readPolicy = queuePolicy(workspaceRoot, config.policyFile, autonomous)
   const recentPolls = new Map()
   const restricted = new Set(workerOnlyTools)
   if (!agentNames || typeof agentNames !== 'object' || Array.isArray(agentNames)) {
@@ -195,9 +197,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     }
     requireReady(record, await inspect(record.github.issue_number, exec.signal))
   }
-  // A single workspace-wide reservation. A crash between reservation and creation
+  // One versioned reservation file per workspace. A crash between reservation and creation
   // permits retry of that exact task only. Never infer completion from elapsed time.
-  async function reserve(files, task, exec) {
+  async function reserve(files, task, exec, id) {
     const path = 'runtime/dsh-governance/issue-slot.json'
     const { signal } = exec
     for (const part of ['runtime', 'runtime/dsh-governance', path]) {
@@ -207,19 +209,36 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     }
     const target = await files.target(path)
     const stat = await ctx.fs.stat(target, signal)
+    const active = []
+    let lastAccepted = 0
     if (stat) {
-      if (stat.type !== 'file' || stat.size > 1024) throw new Error('自领记录异常。')
+      if (stat.type !== 'file' || stat.size > 4096) throw new Error('自领记录异常。')
       const slot = JSON.parse((await files.read(path)).content)
-      if (slot.schema !== 1) throw new Error('自领记录版本异常。')
-      if (slot.task_id === task) return
-      const previous = await readWorkspaceTask(ctx, files, slot.task_id, signal, { optional: true })
-      const prior = previous?.record
-      if (!prior?.github || prior.stage !== 'accepted' || !prior.github_review?.accepted) return 'workspace_busy'
-      const accepted = Date.parse(prior.updated_at)
-      if (!Number.isFinite(accepted) || Date.now() < accepted + 30 * 60_000) return 'cooldown'
+      const ids = slot.schema === 1 ? [slot.task_id] : slot.schema === 2 ? slot.tasks : null
+      if (!Array.isArray(ids) || !ids.length || ids.length > 16 || new Set(ids).size !== ids.length) {
+        throw new Error('自领记录版本或容量异常。')
+      }
+      for (const current of ids) {
+        const previous = await readWorkspaceTask(ctx, files, current, signal, { optional: true })
+        const prior = previous?.record
+        if (!prior?.github || prior.stage !== 'accepted' || !prior.github_review?.accepted) {
+          active.push(current)
+        } else {
+          const accepted = Date.parse(prior.updated_at)
+          if (!Number.isFinite(accepted)) throw new Error('验收时间无效。')
+          lastAccepted = Math.max(lastAccepted, accepted)
+        }
+      }
     }
+    const policy = readPolicy()
+    if (!policy.workers.includes(id)) return 'dispatch_only'
+    if (!policy.maxActive) return 'paused'
+    if (active.includes(task)) return
+    if (active.length >= policy.maxActive) return 'workspace_busy'
+    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return 'cooldown'
+    const reservation = active.length ? { schema: 2, tasks: [...active, task] } : { schema: 1, task_id: task }
     try {
-      await writeWorkspaceTask(ctx, target, { schema: 1, task_id: task },
+      await writeWorkspaceTask(ctx, target, reservation,
         stat ? { kind: 'replaceIfVersion', version: stat.version } : { kind: 'createIfAbsent' }, exec)
     } catch (error) {
       // Another worker may have reserved the slot concurrently.
@@ -241,7 +260,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       return { status: 'already_claimed', task: found.record }
     }
     const task_id = taskId(repository, number)
-    const reason = await reserve(files, task_id, exec)
+    const reason = await reserve(files, task_id, exec, id)
     if (reason) return { status: 'idle', reason }
     const now = new Date().toISOString()
     const record = {
@@ -358,8 +377,14 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     required: ['action'],
     async execute(args, exec) {
       const id = caller(exec)
-      if (['poll', 'claim'].includes(args.action) && id !== supervisorSession && !autonomous.has(id)) {
-        return { status: 'idle', reason: 'dispatch_only' }
+      const policy = ['policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
+      const eligible = policy?.workers.includes(id)
+      if (args.action === 'policy') {
+        return { ...policy, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+      }
+      if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
+        if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
+        if (!policy.maxActive) return { status: 'idle', reason: 'paused' }
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const { signal } = exec
@@ -367,7 +392,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         // The timer chooses neither scope nor identity. Always re-read the pinned card.
         if (!pilot || !onRoute(id, pilot.route)) throw new Error('poll 仅供只读试点线路执行者。')
         const last = recentPolls.get(id)
-        if (last !== undefined && Date.now() - last < 5 * 60_000) return { status: 'idle', reason: 'poll_throttled' }
+        if (last !== undefined && Date.now() - last < policy.pollMinutes * 60_000) return { status: 'idle', reason: 'poll_throttled' }
         recentPolls.set(id, Date.now())
         const snapshot = await inspect(pilot.issue, signal)
         if (snapshot.approval.state !== 'ready') return { status: 'idle', reason: snapshot.approval.state }
@@ -396,7 +421,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
             owner_session: record?.assignment.owner_session, task_id: record?.task_id,
             published_revision: record?.github_publication?.pending ? undefined : record?.github_publication?.revision })
         }
-        return { items, can_auto_claim: autonomous.has(id) }
+        return { items, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       const number = args.issue
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('请选择确切的 GitHub Issue 编号。')

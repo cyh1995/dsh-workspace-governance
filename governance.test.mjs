@@ -1719,3 +1719,78 @@ test('a crash after reserving cannot silently free capacity for another Issue', 
   assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'workspace_busy')
   assert.equal((await q.run('claim')).status, 'claimed')
 })
+
+function livePolicy(q) {
+  q.config.policyFile = join(workspaceRoot + '-policy-' + Math.random() + '.json')
+  const save = overrides => writeFileSync(q.config.policyFile, JSON.stringify({
+    workers: ['target', 'peer'], maxActive: 1, cooldownMinutes: 30, pollMinutes: 5, ...overrides,
+  }))
+  save({})
+  apply(q.ctx, { githubQueue: q.config })
+  return save
+}
+
+test('operator changes worker eligibility and poll interval without reloading the instance', async t => {
+  const q = await pilotFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  save({ workers: ['peer'] })
+  assert.equal((await q.run('claim')).reason, 'dispatch_only')
+  save({ maxActive: 0 })
+  assert.equal((await q.run('poll')).reason, 'paused')
+  save({ workers: ['target'] })
+  assert.equal((await q.run('poll')).status, 'claimed')
+  const later = Date.now() + 120_000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  save({ pollMinutes: 1 })
+  assert.equal((await q.run('poll')).status, 'resume')
+  assert.equal((await q.run('policy')).pollMinutes, 1)
+})
+
+test('raising and lowering capacity preserves both tasks and migrates a legacy slot', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  await q.authorize()
+  await secondCard(q)
+  const first = await q.run('claim')
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'workspace_busy')
+  save({ maxActive: 2 })
+  const second = await q.run('claim', 'peer', { issue: 53 })
+  assert.equal(second.status, 'claimed')
+  save({ maxActive: 0 })
+  assert.equal((await q.run('resume')).task.task_id, first.task.task_id)
+  assert.equal((await q.run('resume', 'peer', { issue: 53 })).task.task_id, second.task.task_id)
+  assert.equal(JSON.parse(q.files.get('/workspace/runtime/dsh-governance/issue-slot.json').body).tasks.length, 2)
+})
+
+test('live cooldown changes apply to the last accepted receipt', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  const receipt = await q.prepareReview()
+  await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })
+  await secondCard(q)
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'cooldown')
+  save({ cooldownMinutes: 0 })
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).status, 'claimed')
+})
+
+test('broken policy blocks intake but allows recovery and independent acceptance', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  const receipt = await q.prepareReview()
+  for (const invalid of [{ workers: ['video'] }, { cooldownMinutes: -1 }, { maxActive: 17 },
+    { pollMinutes: 0 }, { pollMinutes: 1.5 }, { unrecognized: true }]) {
+    save(invalid)
+    await assert.rejects(q.run('claim'), /policyFile/)
+  }
+  writeFileSync(q.config.policyFile, '{')
+  await assert.rejects(q.run('claim'), /policyFile/)
+  rmSync(q.config.policyFile)
+  await assert.rejects(q.run('claim'), /policyFile/)
+  assert.equal((await q.run('resume')).task.revision, receipt.revision)
+  assert.equal((await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })).task.stage, 'accepted')
+})

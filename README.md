@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.6
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.7
 ```
 
-`v0.5.0-issue-queue.6` 是支持 DSH `0.3.0-rc.1` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.0-issue-queue.7` 是支持 DSH `0.3.0-rc.1` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -161,10 +161,34 @@ GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓�
 
 `routes` 决定会话负责的线路，`githubQueue.autoClaimWorkers` 单独列出允许自领的会话 ID。缺省或空数组时无人可以主动领新单。主管不能加入。只允许 A 自领时填写 `autoClaimWorkers: ['<图片会话 A>']`。B 即使在同一线路，也不能通过 `claim` 绕过 `poll`。原有 `workspace_task` 定向派发仍走原流程。只读试点须使用专用会话，勿复用日常接单会话。
 
-- 整个工作区同时只接一张自主领取的 GitHub 工单，等待、阻塞和待验都占用名额。主管验收通过 30 分钟后才允许领下一张。定向派发不占这个名额。
+- 默认整个工作区同时只接一张自主领取的 GitHub 工单，等待、阻塞和待验都占用名额。主管验收通过 30 分钟后才允许领下一张。定向派发不占这个名额。
 - 名额记录在 `runtime/dsh-governance/issue-slot.json`，与原任务一起保留。预留后意外中断只可重试原单，不能删记录抢占。旧版本任务没有名额记录，升级前应先核实并收口旧单。
-- 同一插件实例的同一 Worker 每五分钟最多执行一次 `poll`。重复触发直接返回 `idle`。会话不要重试、转发或向用户报告空轮询。插件重载会清空轮询计时，工作区名额和验收后冷却仍然保留。查状态使用 `resume`。
+- 默认同一插件实例的同一 Worker 每五分钟最多执行一次 `poll`。重复触发直接返回 `idle`。会话不要重试、转发或向用户报告空轮询。插件重载会清空轮询计时，工作区名额和验收后冷却仍然保留。查状态使用 `resume`。
 - 灰度期间只给一个专用会话安排定时。仅在争领验收时临时列入两名测试 Worker。停用自领时清空名单并停用对应定时。已经领取的任务保留原执行人，另按原流程续接或处理阻塞。
+
+### 动态调整自领策略
+
+在 `githubQueue` 里一次性设置 `policyFile: 'D:/DSH-settings/issue-policy.json'` 和 `autoClaimWorkers` 候选名单。使用工作区外的本地普通文件，交给操作者维护，避免执行会话自行授权。首次加载配置后，修改 JSON 无需重启。未设置路径时使用上面的默认值和完整候选名单。
+
+```json
+{
+  "workers": ["session-A"],
+  "maxActive": 1,
+  "cooldownMinutes": 30,
+  "pollMinutes": 5
+}
+```
+
+| 字段 | 范围与含义 |
+|---|---|
+| workers | 当前开放自领的会话 ID，只能从候选名单中选。空数组暂停。 |
+| maxActive | 0 至 16 的整数。0 暂停自领。降低上限保留所有在途单。 |
+| cooldownMinutes | 0 至 1440 的整数。已占名额中最近一单通过验收后，整个工作区等待多久才能继续自领。 |
+| pollMinutes | 1 至 1440 的整数。限制同一实例里单个会话的轮询频率。DSH 定时唤醒计划独立设置。 |
+
+每次保存完整 JSON，建议用同目录临时文件替换。下一次 `poll` 或 `claim` 读取新值。调用 `workspace_issue_queue` 的 `policy` 动作可查看当前值，无需访问 GitHub。文件损坏、缺失或越权会拒绝新领取，原单仍可用 `resume` 查询和交付。暂停不会中止已发起的操作。新增候选会话、调整线路或更换路径需要重新加载宿主配置。
+
+升级兼容旧单名额记录。多名额时所有会话必须共用同一工作区、同一策略和新版插件，不要混跑旧版。改变并发不能扩展只读试点绑定的 Issue 范围。
 
 ### 单账号只读试点与主动领取
 
