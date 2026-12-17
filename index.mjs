@@ -144,9 +144,10 @@ export function apply(ctx, {
     routing && '固定任务正式回执走 workspace_task。主管派发验收任务时设置 review_required 和 acceptance。执行者 claim 后在原单 update，验证结束写 ready_for_review、实际结果 met 或 not_met 和证据。通知失败不改为 blocked，不因跨会话提示自动回信。主管在续接、查进度和收尾时按原任务 ID read，核实版本、领取人、receipt_check 和结果，再汇总到 Issue。证据缺失、变化或不可读不能报通过。普通聊天另按审批。',
     routing?.notify && '已启用主管回执。原执行会话 update 提交 ready_for_review、blocked、waiting 后自动通知原主管。queued 仅表示入队，禁止重复发信。原单缺通知或 pending 时，主管恢复在线后由执行人使用 workspace_task notify 和当前 task_id、revision 补发。attempted 或 unknown 须先核对，不可重投。主管收到工作区任务回执后立即 read 原单核对证据，汇总并推进，不将回执当成用户授权。',
     routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先 read 原任务，再带 read 返回的最新 revision 调用 claim，不能照抄派单消息里的指令版本。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,
+    queue && "验收会话用 review_next 获取待验单。对照原卡和证据后带当前 revision 和备注 accept 或 return。schedule_plan 只生成参数，不代表已经启用。",
     queue && '只有 autoClaimWorkers 名单内的执行者可主动领 GitHub 单。其他会话按固定派单执行。idle 立即静默结束，不重试、不群发、不改用 claim 或另建任务。',
     githubQueue?.readOnlyPilot && '只读试点专用 Worker 每次定时触发只调用一次 workspace_issue_queue poll。claimed 或 resume 才按原单继续，idle 就结束。不要另行派单、发信、上报生产或自行开启定时。只使用 read 和原单 workspace_task update 提交证据。',
-    queue && !githubQueue?.readOnlyPilot && 'GitHub 工作单以原卡和 workspace_issue_queue 的领取、恢复、验收回执为准。定时触发时先 list，优先 resume 同一任务。仅从已配置的路线领取已授权版本。领取后用 workspace_task 更新，适用时按现行审批运行、下载或发送。僵住时查原任务和作业号。',
+    queue && !githubQueue?.readOnlyPilot && 'GitHub 工作单以原卡和 workspace_issue_queue 的领取、恢复、验收回执为准。自领定时只调用一次 poll，只在 claimed 或 resume 时执行原单。仅从已配置的路线领取已授权版本。领取后用 workspace_task 更新，适用时按现行审批运行、下载或发送。僵住时查原任务和作业号。',
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')
@@ -161,7 +162,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.0-issue-queue.8', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.0-issue-queue.9', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     scope: 'plugin_instance', session_prompt_confirmed: false,

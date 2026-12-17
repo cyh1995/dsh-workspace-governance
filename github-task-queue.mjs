@@ -16,7 +16,7 @@ const STATUSES = {
   handoff: 'dsh:blocked', ready_for_review: 'dsh:review', accepted: 'dsh:done',
 }
 const STATUS_LABELS = [...new Set(Object.values(STATUSES))]
-const ACTIONS = ['policy', 'list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
+const ACTIONS = ['schedule_plan', 'review_next', 'policy', 'list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
 
 const sha = value => createHash('sha256').update(value).digest('hex')
 
@@ -77,7 +77,7 @@ function safeNote(value) {
 
 export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config) {
   const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
-    approverIds, supervisorSession, routes: configured, writeBack = false, workerOnlyTools = [],
+    approverIds, supervisorSession, reviewerSession = supervisorSession, autoScan = false, routes: configured, writeBack = false, workerOnlyTools = [],
     agentNames = {}, autoClaimWorkers = [], readOnlyPilot: pin } = config ?? {}
   const routes = new Map(Object.entries(configured ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
   if (!workspaceRoot || typeof remote !== 'string' || !/^[a-z\d][\w-]{0,38}\/[\w.-]{1,100}$/iu.test(remote ?? '') ||
@@ -113,6 +113,12 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       new Set(autoClaimWorkers).size !== autoClaimWorkers.length) {
     throw new Error('autoClaimWorkers 只接受已登记且不重复的执行会话 ID。')
   }
+  if (typeof reviewerSession !== 'string' || !SESSION.test(reviewerSession) || workers.has(reviewerSession) ||
+      typeof autoScan !== 'boolean' || (autoScan && pilot)) {
+    throw new Error('reviewerSession 必须独立于执行者。autoScan 仅适用于正式队列。')
+  }
+  const observers = new Set([supervisorSession, reviewerSession])
+  const cursor = new Map()
   const autonomous = new Set(autoClaimWorkers)
   const readPolicy = queuePolicy(workspaceRoot, config.policyFile, autonomous)
   const recentPolls = new Map()
@@ -121,7 +127,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     throw new Error('githubQueue.agentNames 需要会话 ID 到可读名称的映射。')
   }
   const names = new Map(Object.entries(agentNames))
-  if ([...names].some(([id, name]) => (id !== supervisorSession && !workers.has(id)) ||
+  if ([...names].some(([id, name]) => (!observers.has(id) && !workers.has(id)) ||
       typeof name !== 'string' || !AGENT_NAME.test(name) || name.trim() !== name)) {
     throw new Error('githubQueue.agentNames 只接受已配置的会话和 1 到 64 字符的单行名称。')
   }
@@ -134,7 +140,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   function caller(exec) {
     const id = exec.agent?.session?.id
-    if (!(id === supervisorSession || workers.has(id)) || ctx.get('agents')?.get(id) !== exec.agent) {
+    if (!(observers.has(id) || workers.has(id)) || ctx.get('agents')?.get(id) !== exec.agent) {
       throw new Error('仅已配置并在线的主管或执行会话可访问项目工作单。')
     }
     return id
@@ -145,7 +151,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   async function existing(files, number, signal) {
     return readWorkspaceTask(ctx, files, taskId(repository, number), signal, { optional: true })
   }
-  async function inspect(number, signal, { previewOnly = false } = {}) {
+  async function inspect(number, signal, { previewOnly = false, skipInvalid = false } = {}) {
     if (pilot && number !== pilot.issue) throw new Error('超出只读试点范围。')
     const [issue, actor] = await Promise.all([client.issue(number, signal), client.viewer(signal)])
     if (!Number.isSafeInteger(actor?.id)) throw new Error('无法识别 GitHub 凭据所属账号。')
@@ -154,9 +160,14 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       throw new Error('领取和状态写回使用独立账号。当前凭据可执行只读预览。')
     }
     if (issue.number !== number || issue.pull_request || !labelNames(issue).includes(issueLabel)) {
+      if (skipInvalid) return null
       throw new Error(`工作单需要属于 ${repository} 并带 ${issueLabel} 标签。`)
     }
-    const plan = planFromIssue(repository, issue, routes)
+    let plan
+    try { plan = planFromIssue(repository, issue, routes) } catch (error) {
+      if (skipInvalid) return null
+      throw error
+    }
     const comments = await client.comments(number, signal)
     const approval = issue.state === 'open' ? latestApproval(comments, approvers, plan) : { state: 'closed' }
     const pinned = pilot && actor.id === pilot.account && plan.revision === pilot.revision &&
@@ -175,8 +186,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     }
   }
   function selfOrReviewer(id, record) {
-    if (id !== supervisorSession && (record.assignment.owner_session !== id || !onRoute(id, record.assignment.route))) {
-      throw new Error('仅领取人或主管可处理本工作单回执。')
+    if (!observers.has(id) && (record.assignment.owner_session !== id || !onRoute(id, record.assignment.route))) {
+      throw new Error('仅领取人、验收人或主管可处理本工作单回执。')
     }
   }
   async function validateUpdate(record, exec) {
@@ -199,7 +210,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   // One versioned reservation file per workspace. A crash between reservation and creation
   // permits retry of that exact task only. Never infer completion from elapsed time.
-  async function reserve(files, task, exec, id) {
+  async function readSlots(files, exec) {
     const path = 'runtime/dsh-governance/issue-slot.json'
     const { signal } = exec
     for (const part of ['runtime', 'runtime/dsh-governance', path]) {
@@ -210,6 +221,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     const target = await files.target(path)
     const stat = await ctx.fs.stat(target, signal)
     const active = []
+    const records = []
     let lastAccepted = 0
     if (stat) {
       if (stat.type !== 'file' || stat.size > 4096) throw new Error('自领记录异常。')
@@ -223,6 +235,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         const prior = previous?.record
         if (!prior?.github || prior.stage !== 'accepted' || !prior.github_review?.accepted) {
           active.push(current)
+          if (prior) records.push(prior)
         } else {
           const accepted = Date.parse(prior.updated_at)
           if (!Number.isFinite(accepted)) throw new Error('验收时间无效。')
@@ -230,10 +243,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         }
       }
     }
+    return { active, records, lastAccepted, target, stat }
+  }
+  async function reserve(files, task, exec, id) {
+    const { signal } = exec
+    const { active, records, lastAccepted, target, stat } = await readSlots(files, exec)
     const policy = readPolicy()
     if (!policy.workers.includes(id)) return 'dispatch_only'
     if (!policy.maxActive) return 'paused'
+    if (records.some(r => r.assignment.owner_session === id)) return 'workspace_busy'
     if (active.includes(task)) return
+    if (active.length !== records.length) return 'workspace_busy'
     if (active.length >= policy.maxActive) return 'workspace_busy'
     if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return 'cooldown'
     const reservation = active.length ? { schema: 2, tasks: [...active, task] } : { schema: 1, task_id: task }
@@ -279,8 +299,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   async function review(found, files, snapshot, id, exec, args) {
     const { record, target, stat } = found
-    if (id !== supervisorSession || record.assignment.owner_session === id || record.stage !== 'ready_for_review') {
-      throw new Error('独立主管会话可以验收或打回已提交验收的工作单。')
+    if (id !== reviewerSession || record.assignment.owner_session === id || record.stage !== 'ready_for_review') {
+      throw new Error('独立主管或指定验收会话才可以验收或打回已提交验收的工作单。')
     }
     requireReady(record, snapshot)
     text(args.note, '验收备注', 800)
@@ -365,9 +385,75 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       activePublications.delete(number)
     }
   }
+  async function nextReview(files, exec) {
+    const { records } = await readSlots(files, exec)
+    let skipped = 0
+    for (const record of records) {
+      if (record.stage !== 'ready_for_review' || record.github?.repository !== repository ||
+          (pilot && record.github.issue_number !== pilot.issue)) continue
+      const snapshot = await inspect(record.github.issue_number, exec.signal, { skipInvalid: true })
+      if (!snapshot) { skipped++; continue }
+      try { requireReady(record, snapshot) } catch { skipped++; continue }
+      return { status: 'review', task: record }
+    }
+    return { status: 'idle', reason: 'no_review', skipped }
+  }
+  async function scan(files, id, exec, policy) {
+    const { signal } = exec
+    const { records, active, lastAccepted } = await readSlots(files, exec)
+    const own = records.find(r => r.assignment.owner_session === id)
+    if (own) {
+      if (own.github?.repository !== repository || !onRoute(id, own.assignment.route)) throw new Error('原领取路线或仓库已变。')
+      const snapshot = await inspect(own.github.issue_number, signal)
+      requireReady(own, snapshot)
+      return own.stage === 'in_progress' ? { status: 'resume', task: own } : { status: 'idle', reason: own.stage }
+    }
+    if (records.length >= policy.maxActive) return { status: 'idle', reason: 'workspace_busy' }
+    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return { status: 'idle', reason: 'cooldown' }
+    const candidates = []
+    for (const issue of await client.issues(issueLabel, signal)) {
+      if (issue.pull_request || issue.state !== 'open' || !Number.isSafeInteger(issue.number) ||
+          issue.number < 1 || !labelNames(issue).includes(issueLabel)) continue
+      let plan
+      try { plan = planFromIssue(repository, issue, routes) } catch { continue }
+      if (!onRoute(id, plan.route)) continue
+      if (active.length !== records.length && !active.includes(taskId(repository, issue.number))) continue
+      if (!(await existing(files, issue.number, signal))) candidates.push(plan)
+    }
+    // Rotate past unapproved cards, bounding expensive detail/comment reads per wake.
+    const start = (cursor.get(id) ?? 0) % (candidates.length || 1)
+    const budget = Math.min(5, candidates.length)
+    for (let i = 0; i < budget; i++) {
+      const plan = candidates[(start + i) % candidates.length]
+      const snapshot = await inspect(plan.issue_number, signal, { skipInvalid: true })
+      if (!snapshot || snapshot.approval.state !== 'ready' || snapshot.plan.revision !== plan.revision) continue
+      cursor.delete(id)
+      return claim(files, id, exec, snapshot)
+    }
+    cursor.set(id, candidates.length > budget ? (start + budget) % candidates.length : 0)
+    return { status: 'idle', reason: 'no_ready_card', checked: budget }
+  }
+  function schedulePlan(id, policy) {
+    const qa = id === reviewerSession && id !== supervisorSession
+    if (!qa && (!policy.workers.includes(id) || !policy.maxActive || (!pilot && !autoScan))) {
+      throw new Error('该会话未启用定时自领或独立验收。')
+    }
+    const minutes = Math.max(5, policy.pollMinutes)
+    const start = Date.now() + 120000
+    if (pilot && start + 2 * minutes * 60000 >= Date.parse(pilot.expiresAt)) throw new Error('试点有效期不足。')
+    const stamp = new Date(start).toISOString().replace(/[-:]/gu, '').split('.')[0] + 'Z'
+    return { status: 'plan_only', session: id, args: {
+      title: qa ? '核对待验工作单' : '检查授权工作单',
+      prompt: '仅调用一次 workspace_issue_queue ' + (qa
+        ? 'review_next。仅 review 时核对原卡和真实证据，按原版本 accept 或 return，禁止无证据通过。'
+        : 'poll。仅 claimed 或 resume 时按原卡、授权边界和停点继续并记录证据。') +
+        'idle 静默结束。禁止自行续期、另建任务或跨会话发信。',
+      target: 'this_session', rrule: 'DTSTART:' + stamp + '\nRRULE:FREQ=MINUTELY;INTERVAL=' + minutes + ';COUNT=3',
+    } }
+  }
   const tool = jsonTool({
     name: 'workspace_issue_queue',
-    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，或由主管验收。publish 将确切版本的回执写回已配置仓库。',
+    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 将确切版本的回执写回已配置仓库。',
     properties: {
       action: { type: 'string', enum: ACTIONS },
       issue: { type: 'integer', minimum: 1 },
@@ -377,10 +463,11 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     required: ['action'],
     async execute(args, exec) {
       const id = caller(exec)
-      const policy = ['policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
+      const policy = ['schedule_plan', 'policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
       const eligible = policy?.workers.includes(id)
+      if (args.action === 'schedule_plan') return schedulePlan(id, policy)
       if (args.action === 'policy') {
-        return { ...policy, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+        return { ...policy, scan: pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
@@ -388,12 +475,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const { signal } = exec
+      if (args.action === 'review_next') {
+        if (id !== reviewerSession) throw new Error('仅指定验收会话可以获取待验任务。')
+        return nextReview(files, exec)
+      }
       if (args.action === 'poll') {
-        // The timer chooses neither scope nor identity. Always re-read the pinned card.
-        if (!pilot || !onRoute(id, pilot.route)) throw new Error('poll 仅供只读试点线路执行者。')
+        // Never take a task ID or a session identity from the scheduled prompt.
+        if (!workers.has(id) || (pilot ? !onRoute(id, pilot.route) : !autoScan)) throw new Error('poll 仅供已启用扫描或试点的线路执行者。')
         const last = recentPolls.get(id)
         if (last !== undefined && Date.now() - last < policy.pollMinutes * 60_000) return { status: 'idle', reason: 'poll_throttled' }
         recentPolls.set(id, Date.now())
+        if (!pilot) return scan(files, id, exec, policy)
         const snapshot = await inspect(pilot.issue, signal)
         if (snapshot.approval.state !== 'ready') return { status: 'idle', reason: snapshot.approval.state }
         const prior = (await existing(files, pilot.issue, signal))?.record
@@ -414,7 +506,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
               stage: 'invalid_plan', detail: error.message })
             continue
           }
-          if (id !== supervisorSession && !onRoute(id, route)) continue
+          if (!observers.has(id) && !onRoute(id, route)) continue
           const record = (await existing(files, issue.number, signal))?.record
           items.push({ issue: issue.number, title: issue.title, route,
             stage: record?.stage ?? 'candidate', revision: record?.revision,
@@ -435,7 +527,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         return { status: 'found', approval, task: found.record }
       }
       const snapshot = await inspect(number, signal, { previewOnly: args.action === 'preview' })
-      if (id !== supervisorSession && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
+      if (!observers.has(id) && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
       if (args.action === 'preview') return { ...snapshot.plan, approval: snapshot.approval,
         connection: snapshot.pinned ? 'same_account_read_only_pilot' : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
         ready_command: `/dsh ready ${snapshot.plan.revision}` }
@@ -451,7 +543,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     },
   })
   function executionDenial(exec) {
-    if (pilot && workers.has(exec.agent?.session?.id)) {
+    if (pilot && (workers.has(exec.agent?.session?.id) || (reviewerSession !== supervisorSession && exec.agent?.session?.id === reviewerSession))) {
       const allowed = ['read', 'workspace_issue_queue', 'workspace_session_identity'].includes(exec.name) ||
         (exec.name === 'workspace_task' && ['read', 'update'].includes(exec.arguments?.action) &&
           exec.arguments.task_id === taskId(repository, pilot.issue))
@@ -459,7 +551,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         info: { name: 'WorkspacePilot', code: 'PILOT_READ_ONLY' } }
     }
     const effect = exec.name === 'workspace_comfy_trial' && ['fetch', 'run'].includes(exec.arguments?.action)
-    if (exec.agent?.session?.id !== supervisorSession || !effect && !restricted.has(exec.name)) return
+    if (!observers.has(exec.agent?.session?.id) || !effect && !restricted.has(exec.name)) return
     return { reason: '主管可以核对、审查和验收。由对应执行会话领取并运行。',
       info: { name: 'WorkspaceTaskRouting', code: 'SUPERVISOR_EXECUTION_DENIED' } }
   }

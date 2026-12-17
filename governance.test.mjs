@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolve } from 'node:path/posix'
@@ -1373,6 +1373,9 @@ function queueFixture(t, options = {}) {
     assert.equal(u.origin, 'https://api.github.com')
     const m = init.method
     if (u.pathname === '/user' && m === 'GET') return Response.json(api.viewer)
+    if (m === 'GET' && api.unapproved && /issues\/6[0-4](?:\/comments)?$/u.test(u.pathname)) {
+      return Response.json(u.pathname.endsWith('/comments') ? [] : { ...issue, number: Number(u.pathname.slice(-2)) })
+    }
     if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53')) return Response.json(api.second)
     if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53/comments')) return Response.json(api.secondComments ?? [])
     assert.match(u.pathname, /^\/repos\/owner\/workspace\/issues(?:\/51(?:\/(?:comments|labels).*)?)?$/u)
@@ -1397,7 +1400,7 @@ function queueFixture(t, options = {}) {
     }
     if (u.pathname.endsWith('/issues')) {
       assert.equal(u.searchParams.get('labels'), 'dsh:queue')
-      return Response.json([issue, { ...issue, number: 52, pull_request: {} }])
+      return Response.json(api.list ?? [issue, { ...issue, number: 52, pull_request: {} }])
     }
     return Response.json(issue)
   })
@@ -1807,4 +1810,136 @@ test('session identity resolves QA and lists ambiguous routes without choosing t
     assert.deepEqual((await inspect('source')).diagnostics.matched_routes,[])
     assert.equal((await inspect('target')).role,'picture')
   }
+})
+
+function enableQueue(q) {
+  q.agents.set('qa', { id: 'qa', session: { id: 'qa', cwd: '/workspace' } })
+  Object.assign(q.config, { reviewerSession: 'qa', autoScan: !q.config.readOnlyPilot })
+  apply(q.ctx, { githubQueue: q.config })
+}
+
+test('formal scan skips foreign, paused, invalid and PR cards, then resumes without the supervisor', async t => {
+  const q = queueFixture(t)
+  await assert.rejects(q.run('poll'), /扫描/)
+  await q.authorize()
+  await secondCard(q)
+  q.addComment('/dsh pause')
+  q.api.list = [{ ...q.issue, number: 1, body: '' }, { ...q.issue, number: 2, pull_request: {} },
+    { ...q.issue, number: 3, body: q.issue.body.replace('picture', 'video') }, q.issue, q.api.second]
+  enableQueue(q)
+  q.agents.delete('source')
+  const first = await q.run('poll')
+  assert.equal(first.task.github.issue_number, 53)
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  q.api.list = []
+  enableQueue(q)
+  assert.equal((await q.run('poll')).status, 'resume')
+  q.api.second.state = 'closed'
+  enableQueue(q)
+  await assert.rejects(q.run('poll'), /未授权/)
+  assert.equal(q.api.posts, 0)
+})
+
+test('formal scanning cannot elevate a shared approver credential or bypass the one-worker limit', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  save({ maxActive: 2 })
+  enableQueue(q)
+  q.api.viewer.id = 101
+  await assert.rejects(q.run('poll'), /独立账号/)
+  q.api.viewer.id = 202
+  enableQueue(q)
+  assert.equal((await q.run('poll')).status, 'claimed')
+  assert.equal((await q.run('claim', 'target', { issue: 53 })).reason, 'workspace_busy')
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).status, 'claimed')
+})
+
+test('designated QA checks exact evidence without supervisor and cannot take a worker role', async t => {
+  const q = queueFixture(t)
+  assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, reviewerSession: 'peer' } }), /reviewerSession/)
+  enableQueue(q)
+  const receipt = await q.prepareReview()
+  const args = { revision: receipt.revision, note: 'Checked original line' }
+  await assert.rejects(q.run('accept', 'source', args), /指定验收/)
+  await assert.rejects(q.run('review_next'), /指定验收/)
+  q.agents.delete('source')
+  assert.equal((await q.run('poll')).reason, 'ready_for_review')
+  assert.equal((await q.run('claim', 'qa')).reason, 'dispatch_only')
+  assert.equal((await q.run('review_next', 'qa')).task.revision, receipt.revision)
+  q.put('fixture.md', { verified: false })
+  await assert.rejects(q.run('accept', 'qa', args), /证据/)
+  q.put('fixture.md', { verified: true })
+  assert.equal((await q.run('accept', 'qa', args)).task.github_review.by, 'qa')
+  assert.equal((await q.run('review_next', 'qa')).reason, 'no_review')
+  assert.equal(q.api.posts, 0)
+})
+
+test('independent return survives reload and sends work back to the original owner only', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  enableQueue(q)
+  q.agents.delete('source')
+  await q.run('return', 'qa', { revision: receipt.revision, note: 'Recheck line' })
+  enableQueue(q)
+  assert.equal((await q.run('poll', 'peer')).reason, 'workspace_busy')
+  assert.equal((await q.run('poll')).task.next, 'Recheck line')
+  assert.equal((await q.run('review_next', 'qa')).status, 'idle')
+})
+
+test('pilot plans are bounded, never install a timer and do not grant scheduling or scan privileges', async t => {
+  const q = await pilotFixture(t)
+  enableQueue(q)
+  assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, autoScan: true } }), /autoScan/)
+  for (const from of ['qa', 'target']) {
+    const plan = await q.run('schedule_plan', from)
+    assert.equal(plan.status, 'plan_only')
+    assert.equal(plan.args.target, 'this_session')
+    assert.match(plan.args.rrule, /^DTSTART:\d{8}T\d{6}Z\nRRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=3$/)
+    assert.ok(plan.args.prompt.includes(from === 'qa' ? 'review_next' : 'poll'))
+    assert.equal(q.guard(q.call('schedule_create', plan.args, { from })).info.code, 'PILOT_READ_ONLY')
+  }
+  await assert.rejects(q.run('schedule_plan', 'source'), /未启用/)
+  assert.equal(q.files.size, 0)
+})
+
+test('profile probe detects a stale junction, verifies actual files and never asserts runtime activation', async t => {
+  const { checkInstall } = await import('./check-install.mjs')
+  const profile = mkdtempSync(join(tmpdir(), 'queue-profile-'))
+  t.after(() => rmSync(profile, { recursive: true, force: true }))
+  mkdirSync(join(profile, 'node_modules'))
+  const name = 'comfy-workspace-governance'
+  const path = join(profile, 'node_modules', name)
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { [name]: 'link:fixture' } }))
+  assert.throws(() => checkInstall(profile), /ENOENT/)
+  symlinkSync(process.cwd(), path, 'junction')
+  const result = checkInstall(profile)
+  assert.equal(result.status, 'files_match')
+  assert.equal(result.runtime_verified, false)
+  assert.match(result.sha256, /^[0-9a-f]{64}$/)
+})
+
+test('five pending approvals cannot starve the next authorized card', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  enableQueue(q)
+  q.api.unapproved = true
+  q.api.list = [...Array.from({ length: 5 }, (_, i) => ({ ...q.issue, number: 60 + i })), q.issue]
+  assert.deepEqual(await q.run('poll'), { status: 'idle', reason: 'no_ready_card', checked: 5 })
+  const later = Date.now() + 310000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await q.run('poll')).task.github.issue_number, 51)
+})
+
+test('QA skips a revoked label and does not silently accept or lose the original record', async t => {
+  const q = queueFixture(t)
+  enableQueue(q)
+  const receipt = await q.prepareReview()
+  q.issue.labels = []
+  assert.equal((await q.run('review_next', 'qa')).skipped, 1)
+  assert.equal((await q.run('resume')).task.revision, receipt.revision)
+  q.api.offline = true
+  await assert.rejects(q.run('review_next', 'qa'), /offline/)
 })
