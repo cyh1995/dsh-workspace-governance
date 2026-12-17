@@ -1382,6 +1382,7 @@ function queueFixture(t, options = {}) {
     if (u.pathname.endsWith('/comments') && m === 'GET') return Response.json(comments)
     if (u.pathname.endsWith('/comments') && m === 'POST') {
       api.posts++
+      if (api.rejected) return new Response(null, { status: 403 })
       if (api.lost === 'before') throw new Error('lost before answer')
       const comment = addComment(JSON.parse(init.body).body, service)
       if (api.lost === 'after') throw new Error('lost after answer')
@@ -1963,4 +1964,110 @@ test('GitHub task update returns lossless JSON before first review and publicati
   const q = queueFixture(t)
   const receipt = await q.prepareReview()
   assert.deepEqual(receipt, JSON.parse(JSON.stringify(receipt)))
+})
+
+function drillFixture(t, drillSchedule = false) {
+  const f = fixture()
+  f.agents.set('qa', { id: 'qa', session: { id: 'qa', cwd: '/workspace' } })
+  f.config = { repository: 'local/queue-drill', localDrill: true, drillSchedule, issueLabel: 'dsh:drill',
+    approverIds: [1], autoScan: true, autoClaimWorkers: ['target'], supervisorSession: 'source',
+    reviewerSession: 'qa', routes: { picture: ['target'] } }
+  const save = livePolicy(f)
+  t.after(() => rmSync(f.config.policyFile, { force: true }))
+  f.save = patch => save({ workers: ['target'], cooldownMinutes: 0, ...patch })
+  f.save({})
+  f.queue = (action, from = 'target', args = {}) => f.run('workspace_issue_queue', { action, ...args }, { from })
+  return f
+}
+
+test('offline drill scans, returns, resubmits, accepts, publishes once and advances without any HTTP', async t => {
+  const f = drillFixture(t)
+  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('network forbidden') })
+  f.agents.delete('source')
+  const { task } = await f.queue('poll')
+  assert.equal(task.github.issue_number, 2)
+  assert.match(task.github.url, /^local:/)
+  f.put('AGENTS.md', { line: 1 })
+  const submit = revision => f.run('workspace_task', { action: 'update', task_id: task.task_id, revision,
+    stage: 'ready_for_review', progress: 'read', next: 'review', checkpoint: { scope: task.subject,
+      observation: 'first line', continuation: 'criterion_checked', criterion_result: 'met',
+      evidence: [{ path: 'AGENTS.md', line: 1, excerpt: '{"line":1}' }] } }, { from: 'target' })
+  const review = (action, revision) => f.queue(action, 'qa', { issue: 2, revision, note: 'line check' })
+  await submit(1)
+  assert.equal((await f.queue('review_next', 'qa')).task.revision, 2)
+  await review('return', 2)
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 310000)
+  assert.equal((await f.queue('poll')).task.revision, 3)
+  await submit(3)
+  await review('accept', 4)
+  for (let n = 0; n < 2; n++) assert.equal((await review('publish', 5)).status, 'simulated')
+  const result = await f.queue('drill_status')
+  assert.equal(result.cards[1].publications.length, 1)
+  assert.deepEqual(result.cards[1].labels, ['dsh:drill', 'dsh:done'])
+  t.mock.method(Date, 'now', () => now + 620000)
+  assert.equal((await f.queue('poll')).task.github.issue_number, 3)
+  assert.equal(network.mock.callCount(), 0)
+})
+
+test('drill excludes real credentials and all other tool effects', async t => {
+  const f = drillFixture(t)
+  for (const patch of [{ writeBack: true }, { tokenEnv: 'DSH_REAL' }, { repository: 'real/project' },
+    { localDrill: false }, { issueLabel: 'dsh:queue' }, { autoScan: false }]) {
+    assert.throws(() => apply(f.ctx, { githubQueue: { ...f.config, ...patch } }), /localDrill/)
+  }
+  for (const name of ['schedule_create', 'session_send_message', 'bash', 'workspace_comfy_trial']) {
+    assert.equal(f.guard(f.call(name, {}, { from: 'target' })).info.code, 'DRILL_ONLY')
+  }
+})
+
+test('opt-in drill scheduling permits only exact approved args once, never a different target or session', async t => {
+  const f = drillFixture(t, true)
+  const { args } = await f.queue('schedule_plan')
+  const timer = (patch = {}, from = 'target') => f.call('schedule_create', { ...args, ...patch }, { from })
+  for (const call of [timer({ target: 'new' }), timer({ prompt: 'work' }), timer({}, 'qa'), timer({ rrule: '' })]) {
+    assert.equal((await f.pre(call)).kind, 'deny')
+  }
+  const first = timer()
+  assert.equal((await f.pre(first)).kind, 'allow')
+  assert.equal(f.approvalCalls.length, 1)
+  assert.equal(f.guard(first), undefined)
+  assert.equal((await f.dispatch(first)).isError, false)
+  assert.equal((await f.pre(timer())).kind, 'deny')
+  await assert.rejects(f.queue('schedule_plan'), /登记/)
+})
+
+test('operator pause during scheduling revokes the plan at execution', async t => {
+  const f = drillFixture(t, true)
+  const { args } = await f.queue('schedule_plan')
+  const exec = f.call('schedule_create', args, { from: 'target' })
+  assert.equal((await f.pre(exec)).kind, 'allow')
+  f.save({ maxActive: 0 })
+  assert.equal((await f.dispatch(exec)).isError, true)
+  assert.equal(f.delivered.length, 0)
+})
+
+test('an explicit GitHub rejection is never listed as a published revision', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await q.run('claim')
+  q.api.rejected = true
+  await assert.rejects(q.run('publish', 'target', { revision: 1 }), /403/)
+  assert.equal((await q.run('list')).items[0].published_revision, undefined)
+  q.api.rejected = false
+  await q.run('publish', 'target', { revision: 1 })
+  assert.equal((await q.run('list')).items[0].published_revision, 1)
+})
+
+test('drill timer approval denial and expired plan never reach dispatch', async t => {
+  const f = drillFixture(t, true)
+  f.services.approval.request = async () => 'denied'
+  const { args } = await f.queue('schedule_plan', 'qa')
+  const exec = f.call('schedule_create', args, { from: 'qa' })
+  assert.equal((await f.pre(exec)).kind, 'deny')
+  assert.equal((await f.dispatch(exec)).isError, true)
+  const later = Date.now() + 120000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal(f.guard(exec).info.code, 'DRILL_ONLY')
+  assert.equal(f.delivered.length, 0)
 })

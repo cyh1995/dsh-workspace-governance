@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.10
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.11
 ```
 
-`v0.5.0-issue-queue.10` 是支持 DSH `0.3.0-rc.1` 和 `0.3.0-rc.3` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.0-issue-queue.11` 是支持 DSH `0.3.0-rc.1` 和 `0.3.0-rc.3` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -274,3 +274,33 @@ readOnlyPilot:
 ### 核对迁移后的会话
 
 `workspace_session_identity(details=true)` 的 `diagnostics.matched_routes` 只列本会话命中的线路。单一 QA 线路显示 `role=qa`。多线路时图片执行者沿用图片角色，其他多线路会话保留 `role=null` 并列出所有匹配。角色仅供诊断，交接仍须核实新工单实际领取人、收件记录与读回证据。
+
+## 本地演练多卡队列
+
+只在独立测试宿主、新会话和空工作区使用。演练配置会限制整个插件实例的工具。工作区只放一份测试 AGENTS.md，首行写一段可引用的文字。无需 GitHub 连接。将下列内容放在插件 config 下，另设 mode 为 prompt 和 workspaceRoot 为测试工作区的绝对路径。
+
+```yaml
+githubQueue:
+  localDrill: true
+  drillSchedule: false
+  repository: local/queue-drill
+  issueLabel: dsh:drill
+  autoScan: true
+  writeBack: false
+  approverIds: [1]
+  supervisorSession: coord
+  reviewerSession: qa
+  routes:
+    picture: [worker]
+  autoClaimWorkers: [worker]
+  policyFile: D:/test-config/queue-drill.json
+```
+
+用实际会话 ID 替换 coord、qa、worker。在工作区外创建策略文件，内容为 `{"workers":["worker"],"maxActive":1,"cooldownMinutes":0,"pollMinutes":1}`，同步替换 worker。检查 policy 返回 simulation=true。插件使用内存中的三张卡，复用正式扫描、任务、验收和写回逻辑。标签和评论随实例退出丢失，本地工作单会保留。重新演练使用新空目录，避免混用旧回执。
+
+1. 主管不参与。Worker 调用 poll，跳过未批准的 1 号，领取 2 号。读 AGENTS.md 首行，按 revision=1 提交带引用的 ready_for_review。
+2. QA 用 review_next，指定 issue=2 和实际 revision 做一次演练 return。原 Worker 等轮询间隔过去再 poll，应恢复 2 号。重读后提交，QA 复查并 accept。以每次实际返回的版本为准。
+3. QA 对相同验收版本调用两次 publish，均应返回 simulated。drill_status 中 2 号只有一个 publications ID 和 dsh:done 标签。下次 poll 才能获得 3 号。模拟写回只验证调用顺序及防重，真实 GitHub 的权限和投递另验。
+4. 可选的定时验收需要宿主许可。只在新的独立演练实例设置 drillSchedule=true。指定 Worker 生成 schedule_plan，在本会话用原样 args 调用 schedule_create。批准一次后，按宿主返回的计划 ID 核对三次实际投递。每次仅调用一次 poll，记录工具结果。不要更换目标、修改提示或延长次数。参数在生成 110 秒后失效。每个实例每个会话只允许一次已批准的登记尝试，返回不明先核对已有计划。宿主计划可能跨实例保留，重载前核对并在宿主管理端停用旧计划。
+
+结束清空策略文件的 workers。演练禁止 shell、跨会话发送、模型下载及受管试验。插件工具限制不能代替独立的宿主文件访问范围。

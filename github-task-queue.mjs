@@ -1,3 +1,5 @@
+import { queueDrill } from './queue-drill.mjs'
+import { isDeepStrictEqual } from 'node:util'
 import { queuePolicy } from './queue-policy.mjs'
 import { createHash } from 'node:crypto'
 import { githubIssues, GitHubIssueError } from './github-issues.mjs'
@@ -16,7 +18,7 @@ const STATUSES = {
   handoff: 'dsh:blocked', ready_for_review: 'dsh:review', accepted: 'dsh:done',
 }
 const STATUS_LABELS = [...new Set(Object.values(STATUSES))]
-const ACTIONS = ['schedule_plan', 'review_next', 'policy', 'list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
+const ACTIONS = ['drill_status', 'schedule_plan', 'review_next', 'policy', 'list', 'preview', 'poll', 'claim', 'resume', 'publish', 'accept', 'return']
 
 const sha = value => createHash('sha256').update(value).digest('hex')
 
@@ -50,7 +52,7 @@ function planFromIssue(repository, issue, routes) {
   if (!routes.has(values.route)) throw new Error('工作单线路未配置。')
   const digest = `sha256:${sha(JSON.stringify([repository, issue.number, issue.title, issue.body]))}`
   return { ...values, revision: digest, issue_number: issue.number,
-    title: issue.title, url: `https://github.com/${repository}/issues/${issue.number}` }
+    title: issue.title, url: repository === 'local/queue-drill' ? 'local:queue-drill/' + issue.number : `https://github.com/${repository}/issues/${issue.number}` }
 }
 
 function latestApproval(comments, approvers, plan) {
@@ -106,7 +108,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       Date.parse(pilot.expiresAt) > Date.now() + 24 * 3600_000)) {
     throw new Error('只读试点须绑定专用标签、账号、工单、线路、版本、批准评论和 24 小时内的 UTC 截止时间，禁止写回。')
   }
-  const client = githubIssues(repository, tokenEnv)
+  const { localDrill = false, drillSchedule = false } = config
+  if (typeof localDrill !== 'boolean' || typeof drillSchedule !== 'boolean' || (drillSchedule && !localDrill) ||
+      (localDrill && (pilot || writeBack || config.tokenEnv !== undefined || repository !== 'local/queue-drill' ||
+        issueLabel !== 'dsh:drill' || !autoScan || reviewerSession === supervisorSession ||
+        !routes.has('picture') || routes.size !== 1 || approvers.size !== 1 || !approvers.has(1))) ||
+      (!localDrill && (repository === 'local/queue-drill' || issueLabel === 'dsh:drill'))) {
+    throw new Error('localDrill 须使用隔离的固定演练配置，禁用真实连接与写回。')
+  }
+  const client = localDrill ? queueDrill(issue => planFromIssue(repository, issue, routes)) : githubIssues(repository, tokenEnv)
+  const schedules = new Map()
+  const usedSchedules = new Set()
   const activePublications = new Set()
   const workers = new Set([...routes.values()].flat())
   if (!Array.isArray(autoClaimWorkers) || autoClaimWorkers.some(id => !workers.has(id)) ||
@@ -200,7 +212,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   async function validateExecution(record, exec) {
     if (!record.github) return
-    if (pilot || record.github.read_only_pilot) throw new Error('只读试点不执行试验。')
+    if (localDrill || pilot || record.github.read_only_pilot) throw new Error('只读试点不执行试验。')
     const id = caller(exec)
     if (record.github.repository !== repository || record.assignment.owner_session !== id ||
         !onRoute(id, record.assignment.route) || record.stage !== 'in_progress') {
@@ -323,7 +335,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     return { status: accepted ? 'accepted' : 'returned', task: next }
   }
   async function publish(found, files, snapshot, id, exec, note) {
-    if (!writeBack) throw new Error('当前试点未启用 GitHub 状态写回。')
+    if (!writeBack && !localDrill) throw new Error('当前试点未启用 GitHub 状态写回。')
     const { record, target, stat } = found
     requireReady(record, snapshot)
     const number = record.github.issue_number
@@ -363,7 +375,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
           if (error instanceof GitHubIssueError && [400, 401, 403, 404, 409, 422, 429].includes(error.status)) {
             const latest = await existing(files, number, exec.signal)
             await writeWorkspaceTask(ctx, target, { ...latest.record,
-              github_publication: { revision: record.revision, pending: false } },
+              github_publication: { revision: record.revision, pending: false, failed: true } },
             { kind: 'replaceIfVersion', version: latest.stat.version }, exec)
           }
           throw error
@@ -380,7 +392,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       await writeWorkspaceTask(ctx, target, { ...latest.record,
         github_publication: { revision: record.revision, pending: false, comment_id: comment.id } },
       { kind: 'replaceIfVersion', version: latest.stat.version }, exec)
-      return { status: 'published', issue: record.github.url, comment: comment.html_url, revision: record.revision }
+      return { status: localDrill ? 'simulated' : 'published', issue: record.github.url, comment: comment.html_url, revision: record.revision }
     } finally {
       activePublications.delete(number)
     }
@@ -465,9 +477,20 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       const id = caller(exec)
       const policy = ['schedule_plan', 'policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
       const eligible = policy?.workers.includes(id)
-      if (args.action === 'schedule_plan') return schedulePlan(id, policy)
+      if (args.action === 'drill_status') {
+        if (!localDrill) throw new Error('未开启本地演练。')
+        return client.status()
+      }
+      if (args.action === 'schedule_plan') {
+        const plan = schedulePlan(id, policy)
+        if (drillSchedule) {
+          if (usedSchedules.has(id)) throw new Error('本实例已尝试登记本会话计划，请先核对宿主。')
+          schedules.set(id, { args: structuredClone(plan.args), expires: Date.now() + 110000 })
+        }
+        return plan
+      }
       if (args.action === 'policy') {
-        return { ...policy, scan: pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+        return { ...policy, simulation: localDrill, scan: pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
@@ -512,7 +535,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
             stage: record?.stage ?? 'candidate',
             ...(record ? { revision: record.revision, owner_session: record.assignment.owner_session,
               task_id: record.task_id } : {}),
-            ...(record?.github_publication && !record.github_publication.pending
+            ...(record?.github_publication?.comment_id && !record.github_publication.pending
               ? { published_revision: record.github_publication.revision } : {}) })
         }
         return { items, can_auto_claim: eligible && policy.maxActive > 0 }
@@ -544,7 +567,34 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       throw new Error('未知的工作单队列操作。')
     },
   })
+  function drillTimer(exec) {
+    return drillSchedule && exec.name === 'schedule_create'
+  }
+  function timerAllowed(exec) {
+    const id = exec.agent?.session?.id
+    const plan = schedules.get(id)
+    if (!plan || usedSchedules.has(id) || Date.now() >= plan.expires ||
+        ctx.get('agents')?.get(id) !== exec.agent || !isDeepStrictEqual(plan.args, exec.arguments)) return false
+    try {
+      const policy = readPolicy()
+      return (id === reviewerSession || (policy.workers.includes(id) && policy.maxActive > 0)) &&
+        plan.args.rrule.includes('INTERVAL=' + Math.max(5, policy.pollMinutes) + ';')
+    } catch { return false }
+  }
+  function consumeTimer(exec) {
+    if (!timerAllowed(exec)) return false
+    usedSchedules.add(exec.agent.session.id)
+    return true
+  }
   function executionDenial(exec) {
+    if (localDrill) {
+      if (drillTimer(exec) && timerAllowed(exec)) return
+      const allowed = ['read', 'workspace_issue_queue', 'workspace_session_identity'].includes(exec.name) ||
+        (exec.name === 'workspace_task' && ['read', 'update'].includes(exec.arguments?.action) &&
+          [2, 3].some(n => exec.arguments.task_id === taskId(repository, n)))
+      if (!allowed) return { reason: '本地演练仅允许读取、模拟队列和原任务回执。',
+        info: { name: 'WorkspaceDrill', code: 'DRILL_ONLY' } }
+    }
     if (pilot && (workers.has(exec.agent?.session?.id) || (reviewerSession !== supervisorSession && exec.agent?.session?.id === reviewerSession))) {
       const allowed = ['read', 'workspace_issue_queue', 'workspace_session_identity'].includes(exec.name) ||
         (exec.name === 'workspace_task' && ['read', 'update'].includes(exec.arguments?.action) &&
@@ -557,5 +607,5 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     return { reason: '主管可以核对、审查和验收。由对应执行会话领取并运行。',
       info: { name: 'WorkspaceTaskRouting', code: 'SUPERVISOR_EXECUTION_DENIED' } }
   }
-  return { tool, validateExecution, validateUpdate, executionDenial }
+  return { tool, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
 }
