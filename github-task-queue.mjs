@@ -509,9 +509,11 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
           if (!observers.has(id) && !onRoute(id, route)) continue
           const record = (await existing(files, issue.number, signal))?.record
           items.push({ issue: issue.number, title: issue.title, route,
-            stage: record?.stage ?? 'candidate', revision: record?.revision,
-            owner_session: record?.assignment.owner_session, task_id: record?.task_id,
-            published_revision: record?.github_publication?.pending ? undefined : record?.github_publication?.revision })
+            stage: record?.stage ?? 'candidate',
+            ...(record ? { revision: record.revision, owner_session: record.assignment.owner_session,
+              task_id: record.task_id } : {}),
+            ...(record?.github_publication && !record.github_publication.pending
+              ? { published_revision: record.github_publication.revision } : {}) })
         }
         return { items, can_auto_claim: eligible && policy.maxActive > 0 }
       }

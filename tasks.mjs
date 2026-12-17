@@ -280,8 +280,9 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       }
       const record = {
         ...(prior.assignment ? { assignment: prior.assignment } : {}),
-        ...(prior.github ? { github: prior.github,
-          github_review: prior.github_review, github_publication: prior.github_publication } : {}),
+        ...(prior.github ? { github: prior.github } : {}),
+        ...(prior.github && prior.github_review ? { github_review: prior.github_review } : {}),
+        ...(prior.github && prior.github_publication ? { github_publication: prior.github_publication } : {}),
         task_id: id, revision: prior.revision + 1, subject: prior.subject, goal: prior.goal, stop: prior.stop,
         stage, progress: args.progress, next: args.next, updated_by: session.id,
         ...links,

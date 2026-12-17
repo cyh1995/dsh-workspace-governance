@@ -1943,3 +1943,24 @@ test('QA skips a revoked label and does not silently accept or lose the original
   q.api.offline = true
   await assert.rejects(q.run('review_next', 'qa'), /offline/)
 })
+
+test('queue list is lossless JSON before claim, before publication and after publication', async t => {
+  const q = queueFixture(t)
+  async function item() {
+    const value = await q.run('list', 'source')
+    assert.deepEqual(value, JSON.parse(JSON.stringify(value)))
+    return value.items[0]
+  }
+  assert.equal((await item()).stage, 'candidate')
+  await q.authorize()
+  const { task } = await q.run('claim')
+  assert.equal((await item()).task_id, task.task_id)
+  await q.run('publish', 'target', { revision: task.revision })
+  assert.equal((await item()).published_revision, task.revision)
+})
+
+test('GitHub task update returns lossless JSON before first review and publication', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  assert.deepEqual(receipt, JSON.parse(JSON.stringify(receipt)))
+})
