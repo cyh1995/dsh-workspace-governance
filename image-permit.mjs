@@ -22,9 +22,12 @@ export function sessionIdentity(ctx, root, routing, route, diagnostics) {
         try { files = await workspaceFiles(ctx, root, exec); workspace = true }
         catch { exec.signal.throwIfAborted() }
       }
+      const matches = Object.entries(routing?.routes ?? {}).filter(([, target]) => target === id).map(([key]) => key)
+      // Diagnostics describe configuration, never confer permissions.
+      const role = id === supervisor ? 'supervisor' : id === worker ? route : matches.length === 1 ? matches[0] : null
       let report
       if (args?.details && diagnostics) {
-        report = diagnostics()
+        report = { ...diagnostics(), matched_routes: matches }
         report.disk_rules = null
         report.version_match = null
         if (files) {
@@ -39,7 +42,7 @@ export function sessionIdentity(ctx, root, routing, route, diagnostics) {
         }
       }
       return { ...(report ? {diagnostics:report} : {}), session_id:id, registered:ctx.get('agents')?.get(id) === exec.agent, workspace,
-        role:id === supervisor ? 'supervisor' : id === worker ? route : null,
+        role,
         image_pair_live:!!worker && worker !== supervisor && live(worker) && live(supervisor) }
     },
   })

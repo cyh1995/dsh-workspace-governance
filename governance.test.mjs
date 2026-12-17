@@ -1333,3 +1333,17 @@ test('diagnostics separate an instance prompt render from the current rules file
   assert.equal((await inspect(b)).diagnostics.last_section,null)
   assert.equal((await inspect(b)).diagnostics.disk_rules,null)
 })
+
+test('session identity resolves QA and lists ambiguous routes without choosing the first', async () => {
+  for (const routes of [{picture:'target',qa:'other'}, {qa:'other',checks:'other',picture:'target'}]) {
+    const f=fixture()
+    apply(f.ctx,{crossSessionApproval:true,taskRouting:{supervisorSession:'source',routes},imagePermitRoute:'picture'})
+    const inspect=from=>f.run('workspace_session_identity',{details:true},{from})
+    const qa=await inspect('other')
+    assert.equal(qa.role,routes.checks ? null : 'qa')
+    assert.deepEqual(qa.diagnostics.matched_routes,routes.checks ? ['qa','checks'] : ['qa'])
+    assert.equal(qa.workspace,false)
+    assert.deepEqual((await inspect('source')).diagnostics.matched_routes,[])
+    assert.equal((await inspect('target')).role,'picture')
+  }
+})

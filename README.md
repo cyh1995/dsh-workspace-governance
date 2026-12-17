@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.9
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.10
 ```
 
-`v0.4.9` 支持 DSH `0.3.0-rc.1`／`0.3.0-rc.3` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.10` 支持 DSH `0.3.0-rc.1`／`0.3.0-rc.3` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -155,3 +155,7 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 4. 工具不自行唤醒会话、启动 GPU、发送消息或清除停线。取消会阻止尚未领取的任务，已领取或运行中的任务使用项目停线流程。
 
 同账户仍有共享文件权限，不能防止有权改写工作区的人伪造文件或绕开入口。运行记录含用户原话和会话标识，请勿提交。
+
+### 核对迁移后的会话
+
+`workspace_session_identity(details=true)` 的 `diagnostics.matched_routes` 只列本会话命中的线路。单一 QA 线路显示 `role=qa`。多线路时图片执行者沿用图片角色，其他多线路会话保留 `role=null` 并列出所有匹配。角色仅供诊断，交接仍须核实新工单实际领取人、收件记录与读回证据。
