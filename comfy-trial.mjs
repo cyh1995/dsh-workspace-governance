@@ -18,7 +18,7 @@ function parseOutput(result) {
   }
 }
 
-export function comfyTrialTool(ctx, workspaceRoot, python) {
+export function comfyTrialTool(ctx, workspaceRoot, python, validateIssueExecution) {
   async function boundTrial(args, exec) {
     const files = await workspaceFiles(ctx, workspaceRoot, exec)
     const { record } = await readWorkspaceTask(ctx, files, args.task_id, exec.signal)
@@ -37,6 +37,10 @@ export function comfyTrialTool(ctx, workspaceRoot, python) {
     if (EFFECTS.has(args.action) && record.assignment &&
       (record.assignment.owner_session !== exec.agent.session.id || !record.assignment.claimed_at)) {
       throw new Error('已派单试验由指定执行会话领取后执行。')
+    }
+    if (EFFECTS.has(args.action) && record.github) {
+      if (!validateIssueExecution) throw new Error('需要启用原工作单队列后再提交受管试验。')
+      await validateIssueExecution(record, exec)
     }
     const path = `runtime/gates/${args.gate_task_id}.json`
     const { content, sha256 } = await files.read(path)

@@ -37,13 +37,13 @@ function deny(exec, reason) {
   return { kind: 'deny', reason, info: { name: 'WorkspaceApproval', code } }
 }
 
-export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval, taskRouting }) {
+export function installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools, trialApproval, taskRouting, queueDenial, drillTimer, consumeTimer }) {
   const controlled = new Set(controlledTools)
   if (crossSessionApproval) for (const name of SEND_TOOLS) controlled.add(name)
   if (teamApproval) for (const name of TEAM_TOOLS) controlled.add(name)
   const isTrialAction = exec => trialApproval && exec.name === 'workspace_comfy_trial'
     && ['fetch', 'run'].includes(exec.arguments?.action)
-  const needsApproval = exec => controlled.has(exec.name) || isTrialAction(exec)
+  const needsApproval = exec => controlled.has(exec.name) || isTrialAction(exec) || drillTimer?.(exec)
   const grants = new WeakMap()
   const requested = new WeakSet()
   const liveAgent = id => ctx.get('agents')?.get(id)
@@ -59,7 +59,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   }
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    const roleDenial = taskRouting?.executionDenial(exec)
+    const roleDenial = taskRouting?.executionDenial(exec) ?? queueDenial?.(exec)
     if (roleDenial) return { kind: 'deny', ...roleDenial }
     if (!needsApproval(exec)) return next()
     const decision = await next()
@@ -76,7 +76,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     } catch {
       return deny(exec, '无法核对本次调用的参数。请检查参数后再提交。')
     }
-    let detail = name
+    let detail = drillTimer?.(exec) ? name + " · 本地演练 · 本会话三次 · " + args.rrule : name
     let target
     let targetId
     if (SEND_TOOLS.has(name)) {
@@ -179,7 +179,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   }
 
   ctx.tools.guard(exec => {
-    const roleDenial = taskRouting?.executionDenial(exec)
+    const roleDenial = taskRouting?.executionDenial(exec) ?? queueDenial?.(exec)
     if (roleDenial) return roleDenial
     if (needsApproval(exec) && !matchesGrant(exec, grants.get(exec))) {
       const { reason, info } = deny(exec, '本次调用没有有效批准，或调用参数和目标已变更。')
@@ -188,7 +188,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
   })
 
   ctx.on('tools/execute', async (exec, next) => {
-    const roleDenial = taskRouting?.executionDenial(exec)
+    const roleDenial = taskRouting?.executionDenial(exec) ?? queueDenial?.(exec)
     if (roleDenial) {
       const { reason, info } = roleDenial
       return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
@@ -206,6 +206,10 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     }
     if (!targetUnchanged || !matchesGrant(exec, grant)) {
       const { reason, info } = deny(exec, '本次批准已失效或已使用。')
+      return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
+    }
+    if (drillTimer?.(exec) && !consumeTimer(exec)) {
+      const { reason, info } = deny(exec, '计划已失效或已尝试登记。')
       return { isError: true, error: { message: reason, info }, content: [{ type: 'text', text: reason }] }
     }
     if (grant.routed) {

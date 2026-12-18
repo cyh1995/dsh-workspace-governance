@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.12
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0
 ```
 
-`v0.4.12` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.5.0` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -116,6 +116,129 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 - `workspace_h3_run_receipt` 核对兼容的 ComfyUI `/prompt`、`/history` 和 WebSocket 回执，关联同一作业的提交结果、采样或缓存及输出。
 - 配置 `comfyTrialPython: python` 或 `python3` 后，可用 `workspace_comfy_trial` 管理实现了 `tools/workflow_trial.py` 接口的工作区。先用 `preview` 生成批准清单与哈希，再经宿主审批执行 `fetch` 或 `run`。`status` 查询已有试验，`collect` 核对同一次运行并保存回执。
 
+## GitHub 工作单队列（按需开启）
+
+GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓库绑定成工作单版本。`workspace_issue_queue` 在配置的主机上按线路领取，共用 `workspace_task` 的本地记录与证据检查。
+
+```yaml
+- id: comfy-workspace-governance
+  config:
+    mode: prompt
+    workspaceRoot: 'D:/projects/example-workspace'
+    githubQueue:
+      repository: 'owner/repository'
+      issueLabel: 'dsh:queue-pilot'
+      autoClaimWorkers: []  # 默认只接受派发
+      tokenEnv: 'DSH_GITHUB_ISSUES_TOKEN'
+      approverIds: [123456] # 换成可信人工 GitHub 账号的数字 ID
+      supervisorSession: '<验收和协调会话 ID>'
+      routes:
+        picture: ['<图片会话 A>', '<图片会话 B>']
+      agentNames:
+        '<验收和协调会话 ID>': '验收 Agent'
+        '<图片会话 A>': '图片 Agent A'
+        '<图片会话 B>': '图片 Agent B'
+      writeBack: false
+```
+
+先在隔离 profile 验收。`tokenEnv` 是宿主的变量名，凭据使用与人工审批人分开的专用 GitHub 账号。连接一个指定仓库，读取阶段给 Issues 读权限及 Metadata 读权限，写回阶段给 Issues 写权限。只读 `preview` 可用人工账号现有的读取连接，返回 `same_account_preview_only`。常规领取与写回使用独立连接账号。单账号只读例外见下。保持现用的跨会话、队员和受管 GPU 审批配置。需要限制主管使用某个精确的执行工具时，可配置 `githubQueue.workerOnlyTools`，保持独立只读入口可用。插件以当前宿主的已配置会话 ID 识别领取人和验收人。
+
+工作单带 `issueLabel`，正文包含四个 Markdown 标题 `### 线路`、`### 目标`、`### 停止条件`、`### 验收标准`。线路填配置中的单个键。`preview` 返回具体内容和 `/dsh ready sha256:…`。可信审批人核对原卡后在 GitHub 用原值发表评论。改动标题或正文会改变摘要。可信 `/dsh pause` 可暂停，但已经启动的外部作业仍以其现场回执和停止入口处理。
+
+| 操作 | 调用人与效果 |
+| --- | --- |
+| `list` / `preview` | 主管查看队列，Worker 查看自己的线路。候选卡的授权在 `preview` 与领取时查询。 |
+| `claim` / `resume` | 对应 Worker 获得同一张卡的唯一任务 ID。重启后先 `resume` 取已有链接、当前阶段及授权状态。 |
+| `workspace_task update` | 领取人记录进度、停点和证据。提交验收用 `ready_for_review`，保留试验 ID 和真实运行回执。 |
+| `accept` / `return` | 指定验收人带精确任务版本和备注验收或打回。验收前重读引用文件哈希。 |
+| `publish` | 显式启用 `writeBack` 后，领取人、验收人或主管按当前版本写入结构化评论和状态标签。评论发送结果不明时先回查同一版本。 |
+
+使用写回前在 GitHub 仓库创建 `dsh:working`、`dsh:blocked`、`dsh:review`、`dsh:done` 标签。`publish` 更新这些标签并保留原有标签。GitHub Issue 关闭由现有人工关单流程负责。写回评论只含结构化进展、任务及试验证据引用，`note` 填可发到该仓库的摘要。`publish_unknown` 保留待查记录，请按回执对账。插件以单个工作区宿主为队列控制入口。
+
+新写回的回执根据宿主会话记录署名，包含更新者、原领取者和工单版本。由另一会话代写 GitHub 时同时列出写回者。可在 `agentNames` 给已配置会话指定不同的显示名，未设置时显示会话 ID。自由备注单独引用。GitHub 显示的账号对应实际写回所用的凭据。
+
+### 如何确认试点跑的是新版本
+
+从固定版本的干净检出执行 `node check-install.mjs "D:/profiles/workspace-test"`，参数指向含 package.json 的 profile 目录。脚本只检查直接依赖、实际解析路径、版本和插件文件摘要，不执行目标插件。断链、版本错误或文件不一致时退出码非零。文件一致返回 `files_match` 和 `runtime_verified: false`。在测试宿主内再用 `workspace_session_identity` 的 `details: true` 核对版本，并用 `workspace_issue_queue` 的 `policy` 核对角色和扫描模式。不要通过重启日常会话来排查测试依赖。
+
+### 主管离线时怎样继续
+
+在同一宿主配置 `githubQueue.reviewerSession` 为专用验收会话 ID，须与全部 Worker 分开。配置后只有该会话可验收，主管保留查看与协调。省略时沿用主管验收。两种方式都要先人工或由验收 Agent 检查证据。插件不会自动通过。
+
+| 环节 | 操作与判断 |
+| --- | --- |
+| 正式队列 | 先移除试点配置，使用专门的正式标签、独立连接账号和 `autoScan: true`。默认关闭。只读试点与正式扫描互斥。 |
+| 定时执行 | 允许自领的 Worker 调用一次 `poll`。优先续接自己的在途单，待验或阻塞时不领第二单。没有在途单时按创建顺序检查本线路候选，每轮最多复核五张新卡的详情和评论，后续轮次轮转。 |
+| 独立验收 | 验收会话调用 `review_next`。返回 `review` 时核对原始工作单、版本和证据，再带 issue、revision、note 执行 `accept` 或 `return`。退回后原领取人下次轮询看到修改要求。 |
+| 异常 | `idle` 不发消息。网络失败按错误记录。原单授权撤回或关闭后保留占位，协调者查明原因再处理。不要清除占位或新建重复任务。 |
+| 定时计划 | 专用 Worker 或独立验收会话调用 `schedule_plan` 生成 DSH 参数。固定为本会话、两分钟后起、三次、间隔至少五分钟。动态策略只调整轮询限制。已建的宿主计划需要独立管理。 |
+
+`schedule_plan` 只返回参数。获得宿主授权后，在对应会话按本机 `schedule_create` 的工具定义核对并使用返回的 args，记录定时 ID 和下次触发时间。不能从主管会话代建 this_session。只读试点会拒绝会话自行建立定时，先手动调用验证流程。如宿主没有独立的调度管理入口，保留手动验收，勿放宽工具权限。生产切换、写回和定时启用分别验收。
+
+### 哪些会话能主动领单
+
+`routes` 决定会话负责的线路，`githubQueue.autoClaimWorkers` 单独列出允许自领的会话 ID。缺省或空数组时无人可以主动领新单。主管不能加入。只允许 A 自领时填写 `autoClaimWorkers: ['<图片会话 A>']`。B 即使在同一线路，也不能通过 `claim` 绕过 `poll`。原有 `workspace_task` 定向派发仍走原流程。只读试点须使用专用会话，勿复用日常接单会话。
+
+- 默认整个工作区同时只接一张自主领取的 GitHub 工单，等待、阻塞和待验都占用名额。验收通过 30 分钟后才允许领下一张。定向派发不占这个名额。
+- 名额记录在 `runtime/dsh-governance/issue-slot.json`，与原任务一起保留。预留后意外中断只可重试原单，不能删记录抢占。旧版本任务没有名额记录，升级前应先核实并收口旧单。
+- 默认同一插件实例的同一 Worker 每五分钟最多执行一次 `poll`。重复触发直接返回 `idle`。会话不要重试、转发或向用户报告空轮询。插件重载会清空轮询计时，工作区名额和验收后冷却仍然保留。查状态使用 `resume`。
+- 灰度期间只给一个专用会话安排定时。仅在争领验收时临时列入两名测试 Worker。停用自领时清空名单并停用对应定时。已经领取的任务保留原执行人，另按原流程续接或处理阻塞。
+
+### 动态调整自领策略
+
+在 `githubQueue` 里一次性设置 `policyFile: 'D:/DSH-settings/issue-policy.json'` 和 `autoClaimWorkers` 候选名单。使用工作区外的本地普通文件，交给操作者维护，避免执行会话自行授权。首次加载配置后，修改 JSON 无需重启。未设置路径时使用上面的默认值和完整候选名单。
+
+```json
+{
+  "workers": ["session-A"],
+  "maxActive": 1,
+  "cooldownMinutes": 30,
+  "pollMinutes": 5
+}
+```
+
+| 字段 | 范围与含义 |
+|---|---|
+| workers | 当前开放自领的会话 ID，只能从候选名单中选。空数组暂停。 |
+| maxActive | 0 至 16 的整数。0 暂停自领。降低上限保留所有在途单。 |
+| cooldownMinutes | 0 至 1440 的整数。已占名额中最近一单通过验收后，整个工作区等待多久才能继续自领。 |
+| pollMinutes | 1 至 1440 的整数。限制同一实例里单个会话的轮询频率。DSH 定时唤醒计划独立设置。 |
+
+每次保存完整 JSON，建议用同目录临时文件替换。下一次 `poll` 或 `claim` 读取新值。调用 `workspace_issue_queue` 的 `policy` 动作可查看当前值，无需访问 GitHub。文件损坏、缺失或越权会拒绝新领取，原单仍可用 `resume` 查询和交付。暂停不会中止已发起的操作。新增候选会话、调整线路或更换路径需要重新加载宿主配置。
+
+升级兼容旧单名额记录。多名额时所有会话必须共用同一工作区、同一策略和新版插件，不要混跑旧版。改变并发不能扩展只读试点绑定的 Issue 范围。
+
+### 单账号只读试点与主动领取
+
+使用独立测试 profile 和专用执行会话。两个 Worker 共用一个宿主和同一个工作区任务目录。主管不参与竞争。不要把日常执行会话填进此配置，试点会限制配置中的所有 Worker，只有读取、身份查询、队列工具和指定任务的读取、更新可用。宿主按项目设置读取范围。插件的工具检查不能代替操作系统隔离。
+
+在上方 `githubQueue` 下增加 `readOnlyPilot`。使用仓库只读连接，保留 `issueLabel: dsh:queue-pilot` 和 `writeBack: false`。先核对原卡和可信批准，再由宿主配置固定内容。Worker 的参数不能更换卡、路线、摘要或有效期。
+
+```yaml
+readOnlyPilot:
+  issue: 123
+  account: 123456
+  route: picture
+  revision: 'sha256:<preview 返回的 64 位摘要>'
+  comment: 123456789
+  expiresAt: '<未来 24 小时内的 UTC 时间，格式 YYYY-MM-DDTHH:mm:ssZ>'
+```
+
+1. `account` 是批准评论作者的 GitHub 数字 ID，须与读取连接一致并在 `approverIds` 内。批准评论需要原始、未编辑，内容匹配当前版本。核对 `preview` 的 `connection` 为 `same_account_read_only_pilot`、批准为 `ready`。已有原单恢复时沿用原截止时间。
+2. 争领测试时先把两名同路线 Worker 加入 `autoClaimWorkers`，再各调用一次 `workspace_issue_queue`，参数为 `{"action":"poll"}`。仅 `claimed` 可以开始，`resume` 仅继续同一未完成任务。收到冲突时核对原记录，禁止另建或执行。其他会话已领、待验、已验或暂停均不开始工作。网络错误须保留错误原因。
+3. 由获胜者读取文件并以原任务版本更新证据。验收会话按原任务检查证据后调用 `accept` 或 `return`。试点不会自动发信、提交试验或写 GitHub。全程不允许开启 `writeBack`。工作单只在本机共用文件系统中防重，不能跨主机争领。
+4. 通过手动试验后再由宿主安排限次定时唤醒。插件不会创建定时器。每次唤醒只调用一次 `poll`。暂停、关闭、移除标签、更换批准或过期后不可再推进。保留原回执用于核查。
+
+定时唤醒可在验收后使用 DSH `schedule_create` 让已配置的 Worker 会话检查同一路线。领取授权只覆盖原工作单的范围，独立的下载、GPU、跨会话消息与生产操作沿用现行审批。 [DSH 定时任务](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/tool-catalog.md#schedule_create)
+
+### 单账号的一张真实回执
+
+只需核对一张已批准的工单能否从领取走到 GitHub 时，用全新测试目录和独立 profile，保留原工作区的审核记录。将上例的 `readOnlyPilot` 键替换为 `acceptedReceiptPilot`，沿用同样的六个字段并显式设 `writeBack: true`。只放一个线路、一个 Worker、一个与主管和 Worker 都不同的 `reviewerSession`。将该 Worker 加入 `autoClaimWorkers`。保留 `autoScan: false`。使用有该仓库 Issues 写权限的原批准账号。两种试点互斥，旧只读记录不能升级成可写记录。
+
+1. Worker 手动 `preview` 核对 `same_account_accepted_receipt` 和 `ready`。调用一次 `poll`，按原单只读核对并用 `workspace_task update` 提交可回查证据。
+2. 验收会话用 `review_next` 取原单，检查文件后按原版本 `accept`，凭**验收后**的版本调用 `publish`。只允许验收通过且证据未变的 `met`，不接受备注。插件追加一条固定评论，包含配置的可读名称、任务版本和文件哈希。不会写标签、改正文、关闭或审批工单。
+3. 再次 `publish` 必须返回同一链接。若响应不明、评论缺失或内容冲突，先查原卡，禁止重建任务重发。结束后将可自领人员清空。本次只证明手动链路，自动唤醒要单独实测。
+
 ## 测试和问题反馈
 
 在仓库根目录运行 `npm test`。测试使用替身宿主，覆盖审批拒绝和批准、固定路由、任务领取、版本冲突、恢复与证据核对。现场安装可先用两个会话和一个只读任务，核对投递次数、接收方和领取状态。
@@ -159,6 +282,36 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 ### 核对迁移后的会话
 
 `workspace_session_identity(details=true)` 的 `diagnostics.matched_routes` 只列本会话命中的线路。单一 QA 线路显示 `role=qa`。多线路时图片执行者沿用图片角色，其他多线路会话保留 `role=null` 并列出所有匹配。角色仅供诊断，交接仍须核实新工单实际领取人、收件记录与读回证据。
+
+## 本地演练多卡队列
+
+只在独立测试宿主、新会话和空工作区使用。演练配置会限制整个插件实例的工具。工作区只放一份测试 AGENTS.md，首行写一段可引用的文字。无需 GitHub 连接。将下列内容放在插件 config 下，另设 mode 为 prompt 和 workspaceRoot 为测试工作区的绝对路径。
+
+```yaml
+githubQueue:
+  localDrill: true
+  drillSchedule: false
+  repository: local/queue-drill
+  issueLabel: dsh:drill
+  autoScan: true
+  writeBack: false
+  approverIds: [1]
+  supervisorSession: coord
+  reviewerSession: qa
+  routes:
+    picture: [worker]
+  autoClaimWorkers: [worker]
+  policyFile: D:/test-config/queue-drill.json
+```
+
+用实际会话 ID 替换 coord、qa、worker。在工作区外创建策略文件，内容为 `{"workers":["worker"],"maxActive":1,"cooldownMinutes":0,"pollMinutes":1}`，同步替换 worker。检查 policy 返回 simulation=true。插件使用内存中的三张卡，复用正式扫描、任务、验收和写回逻辑。标签和评论随实例退出丢失，本地工作单会保留。重新演练使用新空目录，避免混用旧回执。
+
+1. 主管不参与。Worker 调用 poll，跳过未批准的 1 号，领取 2 号。读 AGENTS.md 首行，按 revision=1 提交带引用的 ready_for_review。
+2. QA 用 review_next，指定 issue=2 和实际 revision 做一次演练 return。原 Worker 等轮询间隔过去再 poll，应恢复 2 号。重读后提交，QA 复查并 accept。以每次实际返回的版本为准。
+3. QA 对相同验收版本调用两次 publish，均应返回 simulated。drill_status 中 2 号只有一个 publications ID 和 dsh:done 标签。下次 poll 才能获得 3 号。模拟写回只验证调用顺序及防重，真实 GitHub 的权限和投递另验。
+4. 可选的定时验收需要宿主许可。只在新的独立演练实例设置 drillSchedule=true。指定 Worker 生成 schedule_plan，在本会话用原样 args 调用 schedule_create。批准一次后，按宿主返回的计划 ID 核对三次实际投递。每次仅调用一次 poll，记录工具结果。不要更换目标、修改提示或延长次数。参数在生成 110 秒后失效。每个实例每个会话只允许一次已批准的登记尝试，返回不明先核对已有计划。宿主计划可能跨实例保留，重载前核对并在宿主管理端停用旧计划。
+
+结束清空策略文件的 workers。演练禁止 shell、跨会话发送、模型下载及受管试验。插件工具限制不能代替独立的宿主文件访问范围。
 
 ## DSH 升级与兼容性
 

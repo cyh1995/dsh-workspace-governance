@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolve } from 'node:path/posix'
@@ -57,7 +57,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     async writeText(path, body, intent, signal, policy) {
       signal.throwIfAborted()
       assert.equal(policy.mode, 'workspace-write')
-      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
+      assert.ok(path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
       const old = files.get(path)
       if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
       else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
@@ -1334,6 +1334,471 @@ test('diagnostics separate an instance prompt render from the current rules file
   assert.equal((await inspect(b)).diagnostics.disk_rules,null)
 })
 
+function queueFixture(t, options = {}) {
+  const TOKEN_ENV = 'DSH_TEST_GITHUB_QUEUE'
+  const originalToken = process.env[TOKEN_ENV]
+  process.env[TOKEN_ENV] = 'fixture-read-write-token'
+  t.after(() => {
+    if (originalToken === undefined) delete process.env[TOKEN_ENV]
+    else process.env[TOKEN_ENV] = originalToken
+  })
+  const f = fixture(options)
+  f.agents.set('peer', { id: 'peer', session: { id: 'peer', cwd: '/workspace' } })
+  const config = {
+    repository: 'owner/workspace', tokenEnv: TOKEN_ENV, approverIds: [101],
+    supervisorSession: 'source', routes: { picture: ['target', 'peer'], video: 'video' },
+    autoClaimWorkers: ['target', 'peer'],
+    writeBack: options.writeBack ?? true,
+    agentNames: options.agentNames,
+  }
+  const auth = { id: 101, login: 'reviewer' }
+  const service = { id: 202, login: 'queue-service' }
+  const issue = { number: 51, state: 'open', title: 'Read one fixture', labels: [{ name: 'dsh:queue' }, { name: 'keep-me' }],
+    body: '### 线路\n\npicture\n\n### 目标\nRead fixture.md\n### 停止条件\nAfter one read\n### 验收标准\nCite the exact line' }
+  const fixtureTime = '2026-12-11T00:00:00Z'
+  const comments = []
+  const api = { viewer: service, offline: false, lost: '', posts: 0, labels: [] }
+  function addComment(body, user = auth) {
+    const id = comments.length + 1
+    const comment = { id, user, body, created_at: fixtureTime, updated_at: fixtureTime,
+      html_url: `https://github.com/owner/workspace/issues/51#issuecomment-${id}` }
+    comments.push(comment)
+    return comment
+  }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer fixture-read-write-token')
+    assert.equal(init.redirect, 'error')
+    if (api.offline) throw new Error('fixture offline')
+    const u = new URL(url)
+    assert.equal(u.origin, 'https://api.github.com')
+    const m = init.method
+    if (u.pathname === '/user' && m === 'GET') return Response.json(api.viewer)
+    if (m === 'GET' && api.unapproved && /issues\/6[0-4](?:\/comments)?$/u.test(u.pathname)) {
+      return Response.json(u.pathname.endsWith('/comments') ? [] : { ...issue, number: Number(u.pathname.slice(-2)) })
+    }
+    if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53')) return Response.json(api.second)
+    if (m === 'GET' && api.second && u.pathname.endsWith('/issues/53/comments')) return Response.json(api.secondComments ?? [])
+    assert.match(u.pathname, /^\/repos\/owner\/workspace\/issues(?:\/51(?:\/(?:comments|labels).*)?)?$/u)
+    if (u.pathname.endsWith('/comments') && m === 'GET') return Response.json(comments)
+    if (u.pathname.endsWith('/comments') && m === 'POST') {
+      api.posts++
+      if (api.rejected) return new Response(null, { status: 403 })
+      if (api.lost === 'before') throw new Error('lost before answer')
+      const comment = addComment(JSON.parse(init.body).body, api.viewer)
+      if (api.lost === 'after') throw new Error('lost after answer')
+      return Response.json(comment)
+    }
+    if (u.pathname.endsWith('/labels') && m === 'POST') {
+      for (const name of JSON.parse(init.body).labels) issue.labels.push({ name })
+      api.labels.push('added')
+      return Response.json(issue.labels)
+    }
+    if (m === 'DELETE') {
+      const name = decodeURIComponent(u.pathname.split('/').at(-1))
+      issue.labels = issue.labels.filter(label => label.name !== name)
+      api.labels.push('removed')
+      return new Response(null, { status: 204 })
+    }
+    if (u.pathname.endsWith('/issues')) {
+      assert.equal(u.searchParams.get('labels'), 'dsh:queue')
+      return Response.json(api.list ?? [issue, { ...issue, number: 52, pull_request: {} }])
+    }
+    return Response.json(issue)
+  })
+  apply(f.ctx, { githubQueue: config, ...(options.comfyTrialPython ? { comfyTrialPython: options.comfyTrialPython } : {}) })
+  const run = (action, from = 'target', args = {}) => f.run('workspace_issue_queue', { action, issue: 51, ...args }, { from })
+  async function authorize(user = auth) {
+    const preview = await run('preview', 'source')
+    return addComment(preview.ready_command, user)
+  }
+  async function prepareReview(criterion_result = 'met') {
+    await authorize()
+    const { task } = await run('claim')
+    f.put('fixture.md', { verified: true })
+    const scope = task.subject
+    return f.run('workspace_task', { action: 'update', task_id: task.task_id, revision: task.revision,
+      stage: 'ready_for_review', progress: 'Read fixture', next: 'Review fixture',
+      checkpoint: { scope, observation: 'Fixture read', continuation: 'criterion_checked', criterion_result,
+        evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] },
+    }, { from: 'target' })
+  }
+  return { ...f, config, issue, api, comments, runTool: f.run, run, addComment, authorize, prepareReview }
+}
+
+test('GitHub queue elects one claimant, persists ownership and resumes without a supervisor message', async t => {
+  const q = queueFixture(t)
+  assert.deepEqual((await q.run('list')).items.map(item => item.issue), [51])
+  await q.authorize()
+  await assert.rejects(q.run('claim', 'source'), /当前执行会话/)
+  const supervisorRun = await q.pre(q.call('workspace_comfy_trial', { action: 'run' }))
+  assert.equal(supervisorRun.info.code, 'SUPERVISOR_EXECUTION_DENIED')
+  const claims = await Promise.allSettled([q.run('claim'), q.run('claim', 'peer')])
+  const winner = claims.find(claim => claim.value?.status === 'claimed').value.task
+  assert.equal(claims.filter(claim => claim.value?.status === 'claimed').length, 1)
+  assert.equal([...q.files.keys()].filter(path => path.includes('/tasks/')).length, 1)
+  assert.equal(q.delivered.length, 0)
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('resume', winner.assignment.owner_session)).task.task_id, winner.task_id)
+  assert.equal((await q.run('claim', winner.assignment.owner_session)).status, 'already_claimed')
+  assert.equal((await q.run('list', 'source')).items[0].owner_session, winner.assignment.owner_session)
+})
+
+test('claim requires a trusted immutable GitHub scope and pause prevents new managed work', async t => {
+  const q = queueFixture(t, { comfyTrialPython: 'python' })
+  await q.authorize({ id: 404, login: 'untrusted' })
+  await assert.rejects(q.run('claim'), /未授权/)
+  const approval = await q.authorize()
+  approval.updated_at = '2026-12-11T00:00:01Z'
+  await assert.rejects(q.run('claim'), /未授权/)
+  await q.authorize()
+  q.issue.body += '\nAdditional output'
+  await assert.rejects(q.run('claim'), /未授权/)
+  await q.authorize()
+  const { task } = await q.run('claim')
+  q.addComment('/dsh pause')
+  assert.equal((await q.run('resume')).approval, 'paused')
+  const queue = await import('./github-task-queue.mjs')
+  const ingress = queue.githubTaskQueue(q.ctx, workspaceRoot, () => 'test', q.config)
+  await assert.rejects(ingress.validateExecution(task, q.call('workspace_comfy_trial', {}, { from: 'target' })), /已暂停/)
+  q.api.offline = true
+  const resume = await q.run('resume')
+  assert.equal(resume.approval, 'unavailable')
+  assert.equal(resume.task.task_id, task.task_id)
+})
+
+test('an approval principal can preview with the same account and cannot claim or write back', async t => {
+  const q = queueFixture(t)
+  q.api.viewer = { id: 101, login: 'reviewer' }
+  await q.authorize()
+  const preview = await q.run('preview', 'source')
+  assert.equal(preview.connection, 'same_account_preview_only')
+  assert.match(preview.ready_command, /^\/dsh ready sha256:[a-f0-9]{64}$/u)
+  assert.equal(preview.approval.state, 'ready')
+  for (const action of ['claim', 'publish']) await assert.rejects(q.run(action), /独立账号/)
+  assert.equal(q.files.size, 0)
+  assert.equal(q.api.posts, 0)
+})
+
+test('acceptance is independent, rechecks evidence hashes and makes the local revision terminal', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview('not_met')
+  const args = { revision: record.revision, note: 'The negative result answers this experiment.' }
+  await assert.rejects(q.run('accept', 'target', args), /独立主管/)
+  q.put('fixture.md', { verified: false })
+  await assert.rejects(q.run('accept', 'source', args), /证据发生变化/)
+  q.put('fixture.md', { verified: true })
+  const accepted = await q.run('accept', 'source', args)
+  assert.equal(accepted.task.stage, 'accepted')
+  assert.equal(accepted.task.checkpoint.criterion_result, 'not_met')
+  assert.equal((await q.run('resume')).task.github.plan_revision, record.github.plan_revision)
+  await assert.rejects(q.run('return', 'source', { ...args, revision: accepted.task.revision }), /已提交验收/)
+})
+
+test('GitHub publish reconciles an ambiguous network response with one receipt and preserves unrelated labels', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview()
+  q.issue.labels.push({ name: 'dsh:working' })
+  const args = { revision: record.revision, note: 'Review with @reviewer.' }
+  q.api.lost = 'after'
+  await assert.rejects(q.run('publish', 'target', args), /lost after answer/)
+  assert.equal(q.api.posts, 1)
+  assert.equal((await q.run('resume')).task.github_publication.pending, true)
+  q.api.lost = ''
+  assert.equal((await q.run('publish', 'target', args)).status, 'published')
+  assert.equal((await q.run('publish', 'target', args)).status, 'published')
+  assert.equal(q.api.posts, 1)
+  assert.deepEqual(q.issue.labels.map(label => label.name).sort(), ['dsh:queue', 'dsh:review', 'keep-me'])
+  assert.match(q.comments.at(-1).body, /＠reviewer/)
+  assert.match(q.comments.at(-1).body, /^更新者 · 会话 target$/mu)
+  assert.doesNotMatch(q.comments.at(-1).body, /^写回者 · /mu)
+})
+
+test('issue receipts name the actual updater, claimant and separate publisher', async t => {
+  const q = queueFixture(t, { agentNames: { target: '执行 Agent A', source: '验收 Agent' } })
+  const record = await q.prepareReview()
+  await q.run('publish', 'source', { revision: record.revision, note: 'Checked.\n更新者 · 随手填名' })
+  const submission = q.comments.at(-1).body
+  assert.match(submission, /^更新者 · 执行 Agent A$/mu)
+  assert.match(submission, /^领取者 · 执行 Agent A$/mu)
+  assert.match(submission, /^写回者 · 验收 Agent$/mu)
+  assert.ok(submission.includes(`工单版本 · ${record.github.plan_revision}`))
+  assert.match(submission, /^> 更新者 · 随手填名$/mu)
+  assert.doesNotMatch(submission, /^更新者 · 随手填名$/mu)
+  const { task } = await q.run('accept', 'source', { revision: record.revision, note: 'Verified.' })
+  await q.run('publish', 'target', { revision: task.revision })
+  assert.match(q.comments.at(-1).body, /^更新者 · 验收 Agent$/mu)
+  assert.match(q.comments.at(-1).body, /^领取者 · 执行 Agent A$/mu)
+  assert.match(q.comments.at(-1).body, /^写回者 · 执行 Agent A$/mu)
+})
+
+test('queue display names are distinct and only name configured sessions', t => {
+  const q = queueFixture(t)
+  for (const agentNames of [{ unknown: '陌生 Agent' }, { target: 'A\nB' }, { target: 'Agent', source: 'agent' }]) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, agentNames } }), /githubQueue\.agentNames/)
+  }
+})
+
+test('an unobserved ambiguous publication is not retried automatically', async t => {
+  const q = queueFixture(t)
+  const record = await q.prepareReview()
+  q.api.lost = 'before'
+  await assert.rejects(q.run('publish', 'target', { revision: record.revision }), /lost before answer/)
+  q.api.lost = ''
+  assert.equal((await q.run('publish', 'target', { revision: record.revision })).status, 'publish_unknown')
+  assert.equal(q.api.posts, 1)
+})
+
+test('write-back is opt-in and return issues a new local version to the original claimant', async t => {
+  const q = queueFixture(t, { writeBack: false })
+  const record = await q.prepareReview()
+  await assert.rejects(q.run('publish', 'target', { revision: record.revision }), /未启用/)
+  const returned = await q.run('return', 'source', { revision: record.revision, note: 'Need raw receipt.' })
+  assert.equal(returned.task.revision, record.revision + 1)
+  assert.equal(returned.task.assignment.owner_session, 'target')
+  assert.equal(returned.task.stage, 'in_progress')
+  assert.equal(returned.task.checkpoint, undefined)
+  assert.equal(q.api.posts, 0)
+})
+
+async function pilotFixture(t) {
+  const q = queueFixture(t, { writeBack: false })
+  q.api.viewer = { id: 101, login: 'reviewer' }
+  const comment = await q.authorize()
+  const revision = (await q.run('preview')).revision
+  q.issue.labels[0].name = q.config.issueLabel = 'dsh:queue-pilot'
+  q.config.readOnlyPilot = { issue: 51, route: 'picture', account: 101, revision,
+    comment: comment.id, expiresAt: new Date(Date.now() + 3600_000).toISOString().split('.')[0] + 'Z' }
+  apply(q.ctx, { githubQueue: q.config })
+  return q
+}
+
+test('pinned worker polls elect one winner and survive plugin reload without another dispatch', async t => {
+  const q = await pilotFixture(t)
+  q.agents.set('video', { id: 'video', session: { id: 'video', cwd: '/workspace' } })
+  assert.equal((await q.run('preview')).connection, 'same_account_read_only_pilot')
+  await assert.rejects(q.run('poll', 'source'), /执行者/)
+  assert.equal((await q.run('poll', 'video')).reason, 'dispatch_only')
+  const both = await Promise.allSettled([q.run('poll'), q.run('poll', 'peer')])
+  const winners = both.filter(item => item.value?.status === 'claimed')
+  assert.equal(winners.length, 1)
+  const first = winners[0].value.task
+  const owner = first.assignment.owner_session
+  const peer = owner === 'peer' ? 'target' : 'peer'
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll', peer)).reason, 'owned_by_peer')
+  assert.deepEqual(await q.run('poll', owner), { status: 'resume', task: first })
+  assert.equal([...q.files.keys()].filter(path => path.includes('/tasks/')).length, 1)
+  assert.equal(q.delivered.length + q.api.posts, 0)
+  for (const name of ['shell', 'session_send', 'workspace_comfy_trial', 'workspace_image_permit', 'schedule_create']) {
+    const exec = q.call(name, {}, { from: owner })
+    assert.equal(q.guard(exec).info.code, 'PILOT_READ_ONLY')
+    assert.equal((await q.pre(exec)).kind, 'deny')
+    assert.equal((await q.dispatch(exec)).isError, true)
+  }
+  assert.equal(q.guard(q.call('read', {}, { from: owner })), undefined)
+  await assert.rejects(q.run('claim', owner, { issue: 52 }), /范围/)
+  await assert.rejects(q.run('publish', owner, { revision: 1 }), /未启用/)
+})
+
+test('pin requires current approval and open unmodified issue even for subsequent updates', async t => {
+  const q = await pilotFixture(t)
+  const { task } = await q.run('poll')
+  q.issue.state = 'closed'
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'closed')
+  q.issue.state = 'open'
+  q.issue.title += ' changed'
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'changed')
+  q.issue.title = 'Read one fixture'
+  q.addComment('/dsh pause')
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'paused')
+  await assert.rejects(q.run('claim'), /暂停/)
+  const tool = fixture({ files: q.files })
+  apply(tool.ctx, { githubQueue: q.config })
+  await assert.rejects(tool.run('workspace_task', { action: 'update', task_id: task.task_id, revision: 1,
+    progress: 'test', next: 'test' }, { from: 'target' }), /暂停/)
+  await q.authorize()
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'pilot_mismatch_or_expired')
+})
+
+test('expired, wrong account and write-enabled pilots cannot claim', async t => {
+  const q = await pilotFixture(t)
+  assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, writeBack: true } }), /试点/)
+  q.api.viewer.id = 202
+  assert.equal((await q.run('poll')).status, 'idle')
+  q.api.viewer.id = 101
+  q.config.readOnlyPilot.expiresAt = '2000-01-01T00:00:00Z'
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).status, 'idle')
+  await assert.rejects(q.run('claim'), /未授权/)
+  assert.equal(q.files.size, 0)
+})
+
+test('read-only pilot can finish local independent review without reopening or publishing', async t => {
+  const q = await pilotFixture(t)
+  const { task } = await q.run('poll')
+  q.put('fixture.md', { verified: true })
+  const f = fixture({ files: q.files })
+  apply(f.ctx, { githubQueue: q.config })
+  const checkpoint = { scope: task.subject, observation: 'Read', continuation: 'criterion_checked',
+    criterion_result: 'met', evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] }
+  const receipt = await f.run('workspace_task', { action: 'update', task_id: task.task_id, revision: 1,
+    progress: 'Done', next: 'Review', stage: 'ready_for_review', checkpoint }, { from: 'target' })
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'ready_for_review')
+  await q.run('accept', 'source', { revision: receipt.revision, note: 'Checked' })
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('poll')).reason, 'accepted')
+  assert.equal(q.api.posts, 0)
+})
+
+async function secondCard(q) {
+  q.api.second = { ...q.issue, number: 53 }
+  const preview = await q.run('preview', 'peer', { issue: 53 })
+  q.api.secondComments = [{ ...q.comments[0], id: 30, body: preview.ready_command }]
+}
+
+test('routes alone grant no autonomous claims, including explicit claim and direct poll', async t => {
+  const q = await pilotFixture(t)
+  delete q.config.autoClaimWorkers
+  apply(q.ctx, { githubQueue: q.config })
+  q.api.offline = true
+  for (const action of ['poll', 'claim']) assert.equal((await q.run(action)).reason, 'dispatch_only')
+  assert.equal(q.files.size, 0)
+  q.api.offline = false
+  q.config.autoClaimWorkers = ['target']
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('claim', 'peer')).reason, 'dispatch_only')
+  assert.equal((await q.run('poll')).status, 'claimed')
+  q.api.offline = true
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  for (const invalid of [['source'], ['unknown'], ['target', 'target'], 'target']) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, autoClaimWorkers: invalid } }), /autoClaimWorkers/)
+  }
+})
+
+test('simultaneous claims of different cards share one persistent slot', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const claims = await Promise.all([q.run('claim'), q.run('claim', 'peer', { issue: 53 })])
+  assert.equal(claims.filter(x => x.status === 'claimed').length, 1)
+  const other = claims.findIndex(x => x.status === 'idle')
+  assert.ok(other >= 0)
+  apply(q.ctx, { githubQueue: q.config })
+  const again = await q.run('claim', other ? 'peer' : 'target', { issue: other ? 53 : 51 })
+  assert.equal(again.reason, 'workspace_busy')
+  assert.equal(q.files.size, 2)
+})
+
+test('review occupies the slot and acceptance starts a 30 minute cooldown across reloads', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  await secondCard(q)
+  const next = () => q.run('claim', 'peer', { issue: 53 })
+  assert.equal((await next()).reason, 'workspace_busy')
+  await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await next()).reason, 'cooldown')
+  const later = Date.now() + 31 * 60_000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await next()).status, 'claimed')
+})
+
+test('a crash after reserving cannot silently free capacity for another Issue', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const original = q.ctx.fs.writeText
+  q.ctx.fs.writeText = async (...args) => {
+    if (args[0].includes('/tasks/')) throw new Error('interrupted')
+    return original(...args)
+  }
+  await assert.rejects(q.run('claim'), /interrupted/)
+  q.ctx.fs.writeText = original
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'workspace_busy')
+  assert.equal((await q.run('claim')).status, 'claimed')
+})
+
+function livePolicy(q) {
+  q.config.policyFile = join(workspaceRoot + '-policy-' + Math.random() + '.json')
+  const save = overrides => writeFileSync(q.config.policyFile, JSON.stringify({
+    workers: ['target', 'peer'], maxActive: 1, cooldownMinutes: 30, pollMinutes: 5, ...overrides,
+  }))
+  save({})
+  apply(q.ctx, { githubQueue: q.config })
+  return save
+}
+
+test('operator changes worker eligibility and poll interval without reloading the instance', async t => {
+  const q = await pilotFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  save({ workers: ['peer'] })
+  assert.equal((await q.run('claim')).reason, 'dispatch_only')
+  save({ maxActive: 0 })
+  assert.equal((await q.run('poll')).reason, 'paused')
+  save({ workers: ['target'] })
+  assert.equal((await q.run('poll')).status, 'claimed')
+  const later = Date.now() + 120_000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  save({ pollMinutes: 1 })
+  assert.equal((await q.run('poll')).status, 'resume')
+  assert.equal((await q.run('policy')).pollMinutes, 1)
+})
+
+test('raising and lowering capacity preserves both tasks and migrates a legacy slot', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  await q.authorize()
+  await secondCard(q)
+  const first = await q.run('claim')
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'workspace_busy')
+  save({ maxActive: 2 })
+  const second = await q.run('claim', 'peer', { issue: 53 })
+  assert.equal(second.status, 'claimed')
+  save({ maxActive: 0 })
+  assert.equal((await q.run('resume')).task.task_id, first.task.task_id)
+  assert.equal((await q.run('resume', 'peer', { issue: 53 })).task.task_id, second.task.task_id)
+  assert.equal(JSON.parse(q.files.get('/workspace/runtime/dsh-governance/issue-slot.json').body).tasks.length, 2)
+})
+
+test('live cooldown changes apply to the last accepted receipt', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  const receipt = await q.prepareReview()
+  await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })
+  await secondCard(q)
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).reason, 'cooldown')
+  save({ cooldownMinutes: 0 })
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).status, 'claimed')
+})
+
+test('broken policy blocks intake but allows recovery and independent acceptance', async t => {
+  const q = queueFixture(t)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  const receipt = await q.prepareReview()
+  for (const invalid of [{ workers: ['video'] }, { cooldownMinutes: -1 }, { maxActive: 17 },
+    { pollMinutes: 0 }, { pollMinutes: 1.5 }, { unrecognized: true }]) {
+    save(invalid)
+    await assert.rejects(q.run('claim'), /policyFile/)
+  }
+  writeFileSync(q.config.policyFile, '{')
+  await assert.rejects(q.run('claim'), /policyFile/)
+  rmSync(q.config.policyFile)
+  await assert.rejects(q.run('claim'), /policyFile/)
+  assert.equal((await q.run('resume')).task.revision, receipt.revision)
+  assert.equal((await q.run('accept', 'source', { revision: receipt.revision, note: 'Reviewed' })).task.stage, 'accepted')
+})
+
 test('session identity resolves QA and lists ambiguous routes without choosing the first', async () => {
   for (const routes of [{picture:'target',qa:'other'}, {qa:'other',checks:'other',picture:'target'}]) {
     const f=fixture()
@@ -1346,6 +1811,265 @@ test('session identity resolves QA and lists ambiguous routes without choosing t
     assert.deepEqual((await inspect('source')).diagnostics.matched_routes,[])
     assert.equal((await inspect('target')).role,'picture')
   }
+})
+
+function enableQueue(q) {
+  q.agents.set('qa', { id: 'qa', session: { id: 'qa', cwd: '/workspace' } })
+  Object.assign(q.config, { reviewerSession: 'qa', autoScan: !q.config.readOnlyPilot })
+  apply(q.ctx, { githubQueue: q.config })
+}
+
+test('formal scan skips foreign, paused, invalid and PR cards, then resumes without the supervisor', async t => {
+  const q = queueFixture(t)
+  await assert.rejects(q.run('poll'), /扫描/)
+  await q.authorize()
+  await secondCard(q)
+  q.addComment('/dsh pause')
+  q.api.list = [{ ...q.issue, number: 1, body: '' }, { ...q.issue, number: 2, pull_request: {} },
+    { ...q.issue, number: 3, body: q.issue.body.replace('picture', 'video') }, q.issue, q.api.second]
+  enableQueue(q)
+  q.agents.delete('source')
+  const first = await q.run('poll')
+  assert.equal(first.task.github.issue_number, 53)
+  assert.equal((await q.run('poll')).reason, 'poll_throttled')
+  q.api.list = []
+  enableQueue(q)
+  assert.equal((await q.run('poll')).status, 'resume')
+  q.api.second.state = 'closed'
+  enableQueue(q)
+  await assert.rejects(q.run('poll'), /未授权/)
+  assert.equal(q.api.posts, 0)
+})
+
+test('formal scanning cannot elevate a shared approver credential or bypass the one-worker limit', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await secondCard(q)
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  save({ maxActive: 2 })
+  enableQueue(q)
+  q.api.viewer.id = 101
+  await assert.rejects(q.run('poll'), /独立账号/)
+  q.api.viewer.id = 202
+  enableQueue(q)
+  assert.equal((await q.run('poll')).status, 'claimed')
+  assert.equal((await q.run('claim', 'target', { issue: 53 })).reason, 'workspace_busy')
+  assert.equal((await q.run('claim', 'peer', { issue: 53 })).status, 'claimed')
+})
+
+test('designated QA checks exact evidence without supervisor and cannot take a worker role', async t => {
+  const q = queueFixture(t)
+  assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, reviewerSession: 'peer' } }), /reviewerSession/)
+  enableQueue(q)
+  const receipt = await q.prepareReview()
+  const args = { revision: receipt.revision, note: 'Checked original line' }
+  await assert.rejects(q.run('accept', 'source', args), /指定验收/)
+  await assert.rejects(q.run('review_next'), /指定验收/)
+  q.agents.delete('source')
+  assert.equal((await q.run('poll')).reason, 'ready_for_review')
+  assert.equal((await q.run('claim', 'qa')).reason, 'dispatch_only')
+  assert.equal((await q.run('review_next', 'qa')).task.revision, receipt.revision)
+  q.put('fixture.md', { verified: false })
+  await assert.rejects(q.run('accept', 'qa', args), /证据/)
+  q.put('fixture.md', { verified: true })
+  assert.equal((await q.run('accept', 'qa', args)).task.github_review.by, 'qa')
+  assert.equal((await q.run('review_next', 'qa')).reason, 'no_review')
+  assert.equal(q.api.posts, 0)
+})
+
+test('independent return survives reload and sends work back to the original owner only', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  enableQueue(q)
+  q.agents.delete('source')
+  await q.run('return', 'qa', { revision: receipt.revision, note: 'Recheck line' })
+  enableQueue(q)
+  assert.equal((await q.run('poll', 'peer')).reason, 'workspace_busy')
+  assert.equal((await q.run('poll')).task.next, 'Recheck line')
+  assert.equal((await q.run('review_next', 'qa')).status, 'idle')
+})
+
+test('pilot plans are bounded, never install a timer and do not grant scheduling or scan privileges', async t => {
+  const q = await pilotFixture(t)
+  enableQueue(q)
+  assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, autoScan: true } }), /autoScan/)
+  for (const from of ['qa', 'target']) {
+    const plan = await q.run('schedule_plan', from)
+    assert.equal(plan.status, 'plan_only')
+    assert.equal(plan.args.target, 'this_session')
+    assert.match(plan.args.rrule, /^DTSTART:\d{8}T\d{6}Z\nRRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=3$/)
+    assert.ok(plan.args.prompt.includes(from === 'qa' ? 'review_next' : 'poll'))
+    assert.equal(q.guard(q.call('schedule_create', plan.args, { from })).info.code, 'PILOT_READ_ONLY')
+  }
+  await assert.rejects(q.run('schedule_plan', 'source'), /未启用/)
+  assert.equal(q.files.size, 0)
+})
+
+test('profile probe detects a stale junction, verifies actual files and never asserts runtime activation', async t => {
+  const { checkInstall } = await import('./check-install.mjs')
+  const profile = mkdtempSync(join(tmpdir(), 'queue-profile-'))
+  t.after(() => rmSync(profile, { recursive: true, force: true }))
+  mkdirSync(join(profile, 'node_modules'))
+  const name = 'comfy-workspace-governance'
+  const path = join(profile, 'node_modules', name)
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { [name]: 'link:fixture' } }))
+  assert.throws(() => checkInstall(profile), /ENOENT/)
+  symlinkSync(process.cwd(), path, 'junction')
+  const result = checkInstall(profile)
+  assert.equal(result.status, 'files_match')
+  assert.equal(result.runtime_verified, false)
+  assert.match(result.sha256, /^[0-9a-f]{64}$/)
+})
+
+test('five pending approvals cannot starve the next authorized card', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  enableQueue(q)
+  q.api.unapproved = true
+  q.api.list = [...Array.from({ length: 5 }, (_, i) => ({ ...q.issue, number: 60 + i })), q.issue]
+  assert.deepEqual(await q.run('poll'), { status: 'idle', reason: 'no_ready_card', checked: 5 })
+  const later = Date.now() + 310000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal((await q.run('poll')).task.github.issue_number, 51)
+})
+
+test('QA skips a revoked label and does not silently accept or lose the original record', async t => {
+  const q = queueFixture(t)
+  enableQueue(q)
+  const receipt = await q.prepareReview()
+  q.issue.labels = []
+  assert.equal((await q.run('review_next', 'qa')).skipped, 1)
+  assert.equal((await q.run('resume')).task.revision, receipt.revision)
+  q.api.offline = true
+  await assert.rejects(q.run('review_next', 'qa'), /offline/)
+})
+
+test('queue list is lossless JSON before claim, before publication and after publication', async t => {
+  const q = queueFixture(t)
+  async function item() {
+    const value = await q.run('list', 'source')
+    assert.deepEqual(value, JSON.parse(JSON.stringify(value)))
+    return value.items[0]
+  }
+  assert.equal((await item()).stage, 'candidate')
+  await q.authorize()
+  const { task } = await q.run('claim')
+  assert.equal((await item()).task_id, task.task_id)
+  await q.run('publish', 'target', { revision: task.revision })
+  assert.equal((await item()).published_revision, task.revision)
+})
+
+test('GitHub task update returns lossless JSON before first review and publication', async t => {
+  const q = queueFixture(t)
+  const receipt = await q.prepareReview()
+  assert.deepEqual(receipt, JSON.parse(JSON.stringify(receipt)))
+})
+
+function drillFixture(t, drillSchedule = false) {
+  const f = fixture()
+  f.agents.set('qa', { id: 'qa', session: { id: 'qa', cwd: '/workspace' } })
+  f.config = { repository: 'local/queue-drill', localDrill: true, drillSchedule, issueLabel: 'dsh:drill',
+    approverIds: [1], autoScan: true, autoClaimWorkers: ['target'], supervisorSession: 'source',
+    reviewerSession: 'qa', routes: { picture: ['target'] } }
+  const save = livePolicy(f)
+  t.after(() => rmSync(f.config.policyFile, { force: true }))
+  f.save = patch => save({ workers: ['target'], cooldownMinutes: 0, ...patch })
+  f.save({})
+  f.queue = (action, from = 'target', args = {}) => f.run('workspace_issue_queue', { action, ...args }, { from })
+  return f
+}
+
+test('offline drill scans, returns, resubmits, accepts, publishes once and advances without any HTTP', async t => {
+  const f = drillFixture(t)
+  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('network forbidden') })
+  f.agents.delete('source')
+  const { task } = await f.queue('poll')
+  assert.equal(task.github.issue_number, 2)
+  assert.match(task.github.url, /^local:/)
+  f.put('AGENTS.md', { line: 1 })
+  const submit = revision => f.run('workspace_task', { action: 'update', task_id: task.task_id, revision,
+    stage: 'ready_for_review', progress: 'read', next: 'review', checkpoint: { scope: task.subject,
+      observation: 'first line', continuation: 'criterion_checked', criterion_result: 'met',
+      evidence: [{ path: 'AGENTS.md', line: 1, excerpt: '{"line":1}' }] } }, { from: 'target' })
+  const review = (action, revision) => f.queue(action, 'qa', { issue: 2, revision, note: 'line check' })
+  await submit(1)
+  assert.equal((await f.queue('review_next', 'qa')).task.revision, 2)
+  await review('return', 2)
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 310000)
+  assert.equal((await f.queue('poll')).task.revision, 3)
+  await submit(3)
+  await review('accept', 4)
+  for (let n = 0; n < 2; n++) assert.equal((await review('publish', 5)).status, 'simulated')
+  const result = await f.queue('drill_status')
+  assert.equal(result.cards[1].publications.length, 1)
+  assert.deepEqual(result.cards[1].labels, ['dsh:drill', 'dsh:done'])
+  t.mock.method(Date, 'now', () => now + 620000)
+  assert.equal((await f.queue('poll')).task.github.issue_number, 3)
+  assert.equal(network.mock.callCount(), 0)
+})
+
+test('drill excludes real credentials and all other tool effects', async t => {
+  const f = drillFixture(t)
+  for (const patch of [{ writeBack: true }, { tokenEnv: 'DSH_REAL' }, { repository: 'real/project' },
+    { localDrill: false }, { issueLabel: 'dsh:queue' }, { autoScan: false }]) {
+    assert.throws(() => apply(f.ctx, { githubQueue: { ...f.config, ...patch } }), /localDrill/)
+  }
+  for (const name of ['schedule_create', 'session_send_message', 'bash', 'workspace_comfy_trial']) {
+    assert.equal(f.guard(f.call(name, {}, { from: 'target' })).info.code, 'DRILL_ONLY')
+  }
+})
+
+test('opt-in drill scheduling permits only exact approved args once, never a different target or session', async t => {
+  const f = drillFixture(t, true)
+  const { args } = await f.queue('schedule_plan')
+  const timer = (patch = {}, from = 'target') => f.call('schedule_create', { ...args, ...patch }, { from })
+  for (const call of [timer({ target: 'new' }), timer({ prompt: 'work' }), timer({}, 'qa'), timer({ rrule: '' })]) {
+    assert.equal((await f.pre(call)).kind, 'deny')
+  }
+  const first = timer()
+  assert.equal((await f.pre(first)).kind, 'allow')
+  assert.equal(f.approvalCalls.length, 1)
+  assert.equal(f.guard(first), undefined)
+  assert.equal((await f.dispatch(first)).isError, false)
+  assert.equal((await f.pre(timer())).kind, 'deny')
+  await assert.rejects(f.queue('schedule_plan'), /登记/)
+})
+
+test('operator pause during scheduling revokes the plan at execution', async t => {
+  const f = drillFixture(t, true)
+  const { args } = await f.queue('schedule_plan')
+  const exec = f.call('schedule_create', args, { from: 'target' })
+  assert.equal((await f.pre(exec)).kind, 'allow')
+  f.save({ maxActive: 0 })
+  assert.equal((await f.dispatch(exec)).isError, true)
+  assert.equal(f.delivered.length, 0)
+})
+
+test('an explicit GitHub rejection is never listed as a published revision', async t => {
+  const q = queueFixture(t)
+  await q.authorize()
+  await q.run('claim')
+  q.api.rejected = true
+  await assert.rejects(q.run('publish', 'target', { revision: 1 }), /403/)
+  assert.equal((await q.run('list')).items[0].published_revision, undefined)
+  q.api.rejected = false
+  await q.run('publish', 'target', { revision: 1 })
+  assert.equal((await q.run('list')).items[0].published_revision, 1)
+})
+
+test('drill timer approval denial and expired plan never reach dispatch', async t => {
+  const f = drillFixture(t, true)
+  f.services.approval.request = async () => 'denied'
+  const { args } = await f.queue('schedule_plan', 'qa')
+  const exec = f.call('schedule_create', args, { from: 'qa' })
+  assert.equal((await f.pre(exec)).kind, 'deny')
+  assert.equal((await f.dispatch(exec)).isError, true)
+  const later = Date.now() + 120000
+  t.mock.method(Date, 'now', () => later)
+  assert.equal(f.guard(exec).info.code, 'DRILL_ONLY')
+  assert.equal(f.delivered.length, 0)
 })
 
 function coldRecipient(f, id, options = {}) {
@@ -1412,4 +2136,94 @@ test('worker receipt restores the original supervisor without a UI window', asyn
   assert.equal((await f.update('waiting')).notification.status, 'queued')
   assert.deepEqual(calls, ['source'])
   assert.equal(f.inbox.length, 1)
+})
+
+function enableReceipt(q) {
+  q.agents.set('qa', { id: 'qa', session: { id: 'qa', cwd: '/workspace' } })
+  const { readOnlyPilot, ...base } = q.config
+  return { ...base, acceptedReceiptPilot: readOnlyPilot, reviewerSession: 'qa',
+    routes: { picture: ['target'] }, autoClaimWorkers: ['target'], writeBack: true,
+    agentNames: { target: 'Worker A', qa: 'QA B' } }
+}
+
+async function receiptFixture(t, result = 'met') {
+  const q = await pilotFixture(t)
+  const config = enableReceipt(q)
+  apply(q.ctx, { githubQueue: config })
+  assert.equal((await q.run('preview')).connection, 'same_account_accepted_receipt')
+  assert.equal((await q.run('policy')).write_back, 'accepted_receipt_only')
+  await assert.rejects(q.run('schedule_plan'), /不生成定时/)
+  const { task } = await q.run('poll')
+  assert.equal(task.github.accepted_receipt_only, true)
+  q.put('private.txt', { evidence: 'private text' })
+  await assert.rejects(q.run('publish', 'qa', { revision: 1 }), /仅独立验收/)
+  const record = await q.run('resume')
+  assert.equal(record.task.revision, 1)
+  await q.runTool('workspace_task', { action: 'update', task_id: task.task_id, revision: 1,
+    stage: 'ready_for_review', progress: 'private progress', next: 'check', checkpoint: { scope: task.subject,
+      observation: 'private text', continuation: 'criterion_checked', criterion_result: result,
+      evidence: [{ path: 'private.txt', line: 1, excerpt: '{"evidence":"private text"}' }] } }, { from: 'target' })
+  const ready = await q.run('review_next', 'qa')
+  assert.equal(ready.task.revision, 2)
+  await q.run('accept', 'qa', { revision: 2, note: 'private note' })
+  return { ...q, config }
+}
+
+test('a single pinned receipt is posted once, without labels, arbitrary text or file paths', async t => {
+  const q = await receiptFixture(t)
+  const args = { revision: 3 }
+  for (const id of ['source', 'target']) await assert.rejects(q.run('publish', id, args), /仅独立验收/)
+  await assert.rejects(q.run('publish', 'qa', { ...args, note: 'not allowed' }), /不附备注/)
+  await assert.rejects(q.run('publish', 'qa', { ...args, issue: 52 }), /范围/)
+  assert.equal(q.api.posts, 0)
+  const first = await q.run('publish', 'qa', args)
+  assert.equal(first.status, 'published')
+  assert.match(q.comments.at(-1).body, /Worker A.*QA B.*SHA256 · [a-f0-9]{64}/su)
+  assert.doesNotMatch(q.comments.at(-1).body, /private|target|reviewer/u)
+  apply(q.ctx, { githubQueue: q.config })
+  assert.deepEqual(await q.run('publish', 'qa', args), first)
+  assert.deepEqual(q.api.labels, [])
+  q.comments.at(-1).body += ' edited'
+  await assert.rejects(q.run('publish', 'qa', args), /不一致/)
+  q.comments.pop()
+  await assert.rejects(q.run('publish', 'qa', args), /缺失/)
+  assert.equal(q.api.posts, 1)
+})
+
+test('receipt scope cannot elevate existing read-only tasks or use broad pilot options', async t => {
+  const q = await pilotFixture(t)
+  await q.run('poll')
+  const config = enableReceipt(q)
+  for (const extra of [{ writeBack: false }, { readOnlyPilot: q.config.readOnlyPilot }, { reviewerSession: 'source' },
+    { routes: { picture: ['target', 'peer'] } }, { autoScan: true }, { acceptedReceiptPilot: null }]) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...config, ...extra } }), /试点|autoScan/)
+  }
+  apply(q.ctx, { githubQueue: config })
+  await assert.rejects(q.run('poll'), /范围已变/)
+  assert.equal(q.api.posts, 0)
+})
+
+test('pinned receipt rechecks the evidence and latest authorization at publication', async t => {
+  const q = await receiptFixture(t)
+  q.put('private.txt', 'tampered')
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /证据/)
+  q.addComment('/dsh pause')
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /已暂停/)
+  assert.equal(q.api.posts, 0)
+})
+
+test('a failed criterion never becomes a positive single-card receipt', async t => {
+  const q = await receiptFixture(t, 'not_met')
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /验收通过/)
+  assert.equal(q.api.posts, 0)
+})
+
+test('pinned single receipt reconciles a lost response after reload without a second POST', async t => {
+  const q = await receiptFixture(t)
+  q.api.lost = 'after'
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /lost/)
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.run('publish', 'qa', { revision: 3 })).comment, q.comments.at(-1).html_url)
+  assert.equal(q.api.posts, 1)
+  assert.deepEqual(q.api.labels, [])
 })
