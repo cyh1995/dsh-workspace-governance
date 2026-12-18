@@ -1347,3 +1347,69 @@ test('session identity resolves QA and lists ambiguous routes without choosing t
     assert.equal((await inspect('target')).role,'picture')
   }
 })
+
+function coldRecipient(f, id, options = {}) {
+  const agent = f.agents.get(id)
+  f.agents.delete(id)
+  const calls = []
+  f.services.sessionController = { async resolveAgent(requested) {
+    calls.push(requested)
+    if (options.fail) return { error: { code: 'session/agent-busy' } }
+    f.agents.set(id, agent)
+    return { agent }
+  } }
+  return { calls, agent }
+}
+
+test('cold dispatch restores only the assigned ID after checking the original task', async () => {
+  const f = fixture()
+  apply(f.ctx, pictureRouting)
+  const task = await assignedPicture(f)
+  const { calls } = coldRecipient(f, 'target')
+  const wrong = { ...task.dispatch, session: 'unknown' }
+  assert.equal((await f.pre(f.call('session_send', wrong))).kind, 'deny')
+  assert.deepEqual(calls, [])
+  const send = f.call('session_send', task.dispatch)
+  assert.equal((await f.pre(send)).kind, 'allow')
+  assert.deepEqual(calls, ['target'])
+  assert.equal(f.approvalCalls.length, 0)
+  assert.equal((await f.dispatch(send)).isError, false)
+  assert.equal((await f.dispatch(send)).isError, true)
+})
+
+test('failed, archived or moved cold targets leave dispatch retryable', async () => {
+  for (const kind of ['busy','archive','moved']) {
+    const f = fixture()
+    apply(f.ctx, pictureRouting)
+    const task = await assignedPicture(f)
+    const { calls, agent } = coldRecipient(f, 'target', { fail: kind === 'busy' })
+    if (kind === 'archive') f.services.workspaceRegistry = { archivedSessionIds: ['target'] }
+    if (kind === 'moved') agent.session.cwd = '/different'
+    assert.equal((await f.pre(f.call('session_send', task.dispatch))).kind, 'deny')
+    assert.equal(calls.length, kind === 'archive' ? 0 : 1)
+    const result = await f.run('workspace_task', {action:'read', task_id:task.task_id})
+    assert.equal(result.assignment.dispatch_call_id, undefined)
+  }
+})
+
+test('ordinary cold sends wait for approval and reject post-approval archival', async () => {
+  for (const decision of ['denied','allowed-once']) {
+    const f = fixture({ decision })
+    apply(f.ctx, {crossSessionApproval:true})
+    const { calls } = coldRecipient(f, 'target')
+    const send = f.call('session_send', {session:'target',message:'Hello'})
+    assert.equal((await f.pre(send)).kind, decision === 'denied' ? 'deny' : 'allow')
+    assert.equal(f.approvalCalls.length, 1)
+    assert.equal(calls.length, decision === 'denied' ? 0 : 1)
+    f.services.workspaceRegistry = {archivedSessionIds:['target']}
+    assert.equal((await f.dispatch(send)).isError, true)
+  }
+})
+
+test('worker receipt restores the original supervisor without a UI window', async () => {
+  const f = await notificationFixture()
+  const { calls } = coldRecipient(f, 'source')
+  assert.equal((await f.update('waiting')).notification.status, 'queued')
+  assert.deepEqual(calls, ['source'])
+  assert.equal(f.inbox.length, 1)
+})
