@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.11
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.12
 ```
 
-`v0.5.0-issue-queue.11` 是支持 DSH `0.3.0-rc.1` 和 `0.3.0-rc.3` 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.0-issue-queue.12` 是支持从 DSH `0.3.0-rc.1` 起的 0.3 系列 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -304,3 +304,17 @@ githubQueue:
 4. 可选的定时验收需要宿主许可。只在新的独立演练实例设置 drillSchedule=true。指定 Worker 生成 schedule_plan，在本会话用原样 args 调用 schedule_create。批准一次后，按宿主返回的计划 ID 核对三次实际投递。每次仅调用一次 poll，记录工具结果。不要更换目标、修改提示或延长次数。参数在生成 110 秒后失效。每个实例每个会话只允许一次已批准的登记尝试，返回不明先核对已有计划。宿主计划可能跨实例保留，重载前核对并在宿主管理端停用旧计划。
 
 结束清空策略文件的 workers。演练禁止 shell、跨会话发送、模型下载及受管试验。插件工具限制不能代替独立的宿主文件访问范围。
+
+## DSH 升级与兼容性
+
+同一 0.3 系列的后续 RC 和补丁版无需逐个修改版本号。DSH 读取 package.json 的 engines.dsh，范围止于 0.4 的首个预发布版之前。版本范围只决定能否加载。宿主若改变事件或服务接口，仍需适配和回归。不要关闭兼容检查或长期设置版本豁免。
+
+在独立检出中使用目标 DSH 支持的 Node.js 版本运行下面的检查。示例检验 0.3.0-rc.4，换版时把命令中的包版本一起替换。不要在正在运行的 profile 目录安装测试依赖。
+
+```sh
+npm install --ignore-scripts --no-save --no-package-lock @deepseek-ai/dsh-app-boot@0.3.0-rc.4
+npm test
+npm run test:dsh
+```
+
+检查使用官方版本判定函数、插件真实入口及模拟会话。本机升级后再核对实际 profile 的加载路径、版本和日志。旧 tag 或旧副本需一次性换到新版本，原配置和数据目录保持不变。
