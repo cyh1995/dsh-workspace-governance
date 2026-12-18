@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.10
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.4.11
 ```
 
-`v0.4.10` 支持 DSH `0.3.0-rc.1`／`0.3.0-rc.3` 和 0.2 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
+`v0.4.11` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。原生 `session_send_message` 开启 `crossSessionApproval` 后按确切 `session_id` 和消息内容请求一次性批准。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -159,3 +159,17 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 ### 核对迁移后的会话
 
 `workspace_session_identity(details=true)` 的 `diagnostics.matched_routes` 只列本会话命中的线路。单一 QA 线路显示 `role=qa`。多线路时图片执行者沿用图片角色，其他多线路会话保留 `role=null` 并列出所有匹配。角色仅供诊断，交接仍须核实新工单实际领取人、收件记录与读回证据。
+
+## DSH 升级与兼容性
+
+同一 0.3 系列的后续 RC 和补丁版无需逐个修改版本号。DSH 读取 package.json 的 engines.dsh，范围止于 0.4 的首个预发布版之前。版本范围只决定能否加载。宿主若改变事件或服务接口，仍需适配和回归。不要关闭兼容检查或长期设置版本豁免。
+
+在独立检出中使用目标 DSH 支持的 Node.js 版本运行下面的检查。示例检验 0.3.0-rc.4，换版时把命令中的包版本一起替换。不要在正在运行的 profile 目录安装测试依赖。
+
+```sh
+npm install --ignore-scripts --no-save --no-package-lock @deepseek-ai/dsh-app-boot@0.3.0-rc.4
+npm test
+npm run test:dsh
+```
+
+检查使用官方版本判定函数、插件真实入口及模拟会话。本机升级后再核对实际 profile 的加载路径、版本和日志。旧 tag 或旧副本需一次性换到新版本，原配置和数据目录保持不变。
