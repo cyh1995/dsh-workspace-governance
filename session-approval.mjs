@@ -7,6 +7,31 @@ const TEAM_TARGET_TOOLS = new Set(['send_message', 'interrupt_agent'])
 const TEAM_TOOLS = ['subagent', 'subagent_fork', 'subagent_oar', ...TEAM_TARGET_TOOLS]
 const APPROVAL_MS = 120_000
 
+const archived = (ctx, id) => ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(id)
+
+// The controller owns restoration and shares concurrent requests. Never create a replacement session.
+export async function restoreRecipient(ctx, id, signal) {
+  signal.throwIfAborted()
+  if (archived(ctx, id)) throw new Error('目标会话已归档。')
+  const controller = ctx.get('sessionController')
+  if (!controller?.resolveAgent) throw new Error('宿主没有会话恢复服务，请检查 profile。')
+  const { promise, reject } = Promise.withResolvers()
+  const abort = () => reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    const result = await Promise.race([controller.resolveAgent(id), promise])
+    signal.throwIfAborted()
+    const agent = result?.agent
+    if (!result?.error && agent?.id === id && agent.session?.id === id &&
+        ctx.get('agents')?.get(id) === agent && !archived(ctx, id)) return agent
+  } catch {
+    signal.throwIfAborted()
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+  throw new Error('宿主未能恢复目标会话，请核对准确 ID、归档状态与会话归属。')
+}
+
 function deny(exec, reason) {
   const code = SEND_TOOLS.has(exec.name) ? 'CROSS_SESSION_DENIED' : 'WORKSPACE_ACTION_DENIED'
   return { kind: 'deny', reason, info: { name: 'WorkspaceApproval', code } }
@@ -71,15 +96,16 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
       }
       const id = reply ? args?.to : (native || useSessionId ? nativeSession : session)
       if (reply && typeof id === 'string' && id.startsWith('cs_')) {
-        return deny(exec, '回复审批需要在线会话的真实 ID。任务交付请更新 workspace_task，无需回信。')
+        return deny(exec, '回复审批需要会话的真实 ID。任务交付请更新 workspace_task，无需回信。')
       }
       if (typeof id !== 'string' || id !== id.trim() || !id || id === caller.session.id ||
           typeof message !== 'string' || !message.trim()) {
         return deny(exec, '发送需要指定另一会话的确切 ID 和消息正文。先用 session_list 核对。')
       }
       target = liveAgent(id)
-      if (!native && (!target || target.id !== id)) {
-        return deny(exec, '目标会话需已打开。请核对 session_list 中的确切 ID 后再发送。')
+      if (archived(ctx, id) || (target && target.id !== id) ||
+          (!native && !target && !ctx.get('sessionController')?.resolveAgent)) {
+        return deny(exec, '目标会话已归档、ID 不匹配或宿主无法恢复，请核对 session_list。')
       }
       targetId = id
       const delivery = reply ? 'steer' : native ? 'native' : force === true ? 'force_insert' : (useSessionId ? (mode === 'followup' ? 'followup' : 'steer') : (mode ?? 'queue'))
@@ -87,6 +113,10 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     }
     if (taskRouting?.isDispatch(name, args)) {
       try {
+        if (!target) {
+          await taskRouting.checkDispatch(exec, args, undefined, { beforeRestore: true })
+          target = await restoreRecipient(ctx, targetId, AbortSignal.any([exec.signal, AbortSignal.timeout(APPROVAL_MS)]))
+        }
         await taskRouting.checkDispatch(exec, args, target)
       } catch (error) {
         return deny(exec, error.message)
@@ -130,6 +160,10 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     if (outcome !== 'allowed-once' || signal.aborted) {
       return deny(exec, `本次动作未获批准 (${outcome})。等待用户下一次明确指令。`)
     }
+    if (targetId && !target && name !== NATIVE_SEND_TOOL) {
+      try { target = await restoreRecipient(ctx, targetId, signal) }
+      catch (error) { return deny(exec, error.message) }
+    }
     const grant = { name, callId, caller, target, targetId, teamTarget, args, signal }
     if (!matchesGrant(exec, grant)) return deny(exec, '审批期间调用参数或目标发生变化。请重新确认。')
     grants.set(exec, grant)
@@ -140,6 +174,7 @@ export function installActionApproval(ctx, { crossSessionApproval, teamApproval,
     return grant && !grant.signal.aborted && !exec.signal.aborted &&
       grant.name === exec.name && grant.callId === exec.callId && grant.caller === exec.agent &&
       isDeepStrictEqual(grant.args, exec.arguments) &&
+      (!grant.targetId || !archived(ctx, grant.targetId)) &&
       (!grant.target || liveAgent(grant.targetId) === grant.target)
   }
 

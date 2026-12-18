@@ -163,7 +163,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.0-issue-queue.12', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.0-issue-queue.13', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     scope: 'plugin_instance', session_prompt_confirmed: false,

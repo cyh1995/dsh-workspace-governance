@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.12
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0-issue-queue.13
 ```
 
-`v0.5.0-issue-queue.12` 是支持从 DSH `0.3.0-rc.1` 起的 0.3 系列 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.0-issue-queue.13` 是支持从 DSH `0.3.0-rc.1` 起的 0.3 系列 的工作单候选。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -44,7 +44,7 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 
 ### 固定路由和领取
 
-在选定工作区启用跨会话审批，并配置负责派单的会话和接单角色。示例角色名 `review` 可以按自己的分工调整。会话 ID 由各会话调用 `workspace_session_identity` 核对。固定路由使用在线会话的真实 ID。
+在选定工作区启用跨会话审批，并配置负责派单的会话和接单角色。示例角色名 `review` 可以按自己的分工调整。会话 ID 由各会话调用 `workspace_session_identity` 核对。固定路由使用真实会话 ID。重启后无需先打开目标窗口。派单先核对任务、版本和固定接收方，再由宿主 sessionController.resolveAgent 恢复会话并复核工作区。普通消息仍需单次审批。恢复失败不会记为派单尝试。派单尝试不代表送达，需看到接单回执。
 
 ```yaml
 - id: comfy-workspace-governance
@@ -80,9 +80,9 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 
 启用 `taskRouting.notifySupervisor: true` 后，原执行会话提交 ready_for_review、blocked 或 waiting 时，插件把本次任务号、版本、角色和状态排入原主管的下一轮。在线但空闲的主管会被唤醒，忙碌时不插队。消息标注为 agent-message，不提供自由正文或改派目标。仅限已派发、已领取且路由仍匹配的原单。普通会话消息仍按原审批规则处理。
 
-在原单 read 检查 notification。queued 只说明已入队，主管收到后应 read 核对版本、证据并汇总。若主管离线或工作区不匹配则保存 pending。主管恢复后，原执行人可用 `workspace_task` 的 notify 动作，传原 task_id 和最新 revision 补发。升级前已交付的旧单也可这样通知。相同版本不会重复投递，attempted 或 unknown 先查收件记录。不要为重发而重复 update。默认关闭，不扫描或群发历史任务。
+在原单 read 检查 notification。queued 只说明已入队，主管收到后应 read 核对版本、证据并汇总。若宿主无法恢复主管或工作区不匹配则保存 pending。主管恢复后，原执行人可用 `workspace_task` 的 notify 动作，传原 task_id 和最新 revision 补发。升级前已交付的旧单也可这样通知。相同版本不会重复投递，attempted 或 unknown 先查收件记录。不要为重发而重复 update。默认关闭，不扫描或群发历史任务。
 
-使用 lzlrt 时，单独授权的 session_reply 使用 to 和 text，to 取在线会话真实 ID。短别名不能用于审批。回信会插队，仍需宿主单次审批。派单附带的回信提示不构成许可。
+使用 lzlrt 时，单独授权的 session_reply 使用 to 和 text，to 取会话真实 ID。短别名不能用于审批。回信会插队，仍需宿主单次审批。派单附带的回信提示不构成许可。
 
 多个会话可共用一个 profile。任务版本、指定接收者和审批回执用于约束各自的操作。跨任务的消息和不在固定路由内的操作按其实际工具权限处理。
 

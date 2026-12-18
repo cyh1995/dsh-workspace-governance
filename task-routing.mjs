@@ -1,3 +1,4 @@
+import { restoreRecipient } from './session-approval.mjs'
 import { randomUUID } from 'node:crypto'
 import { readWorkspaceTask, writeWorkspaceTask } from './tasks.mjs'
 import { workspaceFiles } from './workspace.mjs'
@@ -56,7 +57,12 @@ export function taskRouting(ctx, workspaceRoot, config) {
     const current = await readWorkspaceTask(ctx, files, record.task_id, exec.signal)
     if (current.record.revision !== record.revision) throw new Error('任务已更新，请读取新版本。')
     if (current.record.notification && current.record.notification.status !== 'pending') return current.record
-    const supervisor = live(supervisorSession)
+    let supervisor = live(supervisorSession)
+    if (!supervisor) {
+      try {
+        supervisor = await restoreRecipient(ctx, supervisorSession, AbortSignal.any([exec.signal, AbortSignal.timeout(15000)]))
+      } catch { exec.signal.throwIfAborted() } // Keep a pending notification if restoration is unavailable.
+    }
     function available() {
       return verifiedSession(supervisor, supervisorSession) && typeof supervisor.followup === 'function' &&
         verifiedSession(worker, a.owner_session) &&
@@ -157,16 +163,16 @@ export function taskRouting(ctx, workspaceRoot, config) {
     isDispatch(name, args) {
       return name === 'session_send' && typeof args?.message === 'string' && args.message.startsWith(MESSAGE_PREFIX)
     },
-    async checkDispatch(exec, args, target, { recordAttempt = false } = {}) {
+    async checkDispatch(exec, args, target, { recordAttempt = false, beforeRestore = false } = {}) {
       const message = MESSAGE.exec(args.message)
       const recipient = args[adapter.field]
       if (!message || args.mode !== adapter.mode || (args.force_insert !== undefined && args.force_insert !== false) ||
         Object.keys(args).some(name => !sendKeys.has(name)) || !verifiedSession(exec.agent, supervisorSession) ||
-        !verifiedSession(target, recipient)) {
+        (!beforeRestore && !verifiedSession(target, recipient)) || (beforeRestore && recordAttempt)) {
         throw new Error('固定派单仅接受配置会话的原始排队参数。')
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
-      await workspaceFiles(ctx, workspaceRoot, { ...exec, agent: target })
+      if (!beforeRestore) await workspaceFiles(ctx, workspaceRoot, { ...exec, agent: target })
       const existing = await readWorkspaceTask(ctx, files, message[1], exec.signal)
       const assignment = existing.record.assignment
       if (existing.record.stage !== 'in_progress' || assignment?.assigned_by !== supervisorSession ||
