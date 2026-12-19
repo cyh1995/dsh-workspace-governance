@@ -158,7 +158,8 @@ export function apply(ctx, {
     queue && '只有 autoClaimWorkers 名单内的执行者可主动领 GitHub 单。其他会话按固定派单执行。idle 立即静默结束，不重试、不群发、不改用 claim 或另建任务。',
     githubQueue?.readOnlyPilot && '只读试点专用 Worker 每次定时触发只调用一次 workspace_issue_queue poll。claimed 或 resume 才按原单继续，idle 就结束。不要另行派单、发信、上报生产或自行开启定时。只使用 read 和原单 workspace_task update 提交证据。',
     githubQueue?.acceptedReceiptPilot && '单卡回执试点仅手动 poll 一次。Worker 只读核对原单并更新证据。独立验收人核实通过后用验收后的 revision 调用 publish，仅向原单追加固定结果。禁止其他写回或定时。不要宣称自动运行。',
-    queue && !githubQueue?.readOnlyPilot && !githubQueue?.acceptedReceiptPilot && 'GitHub 工作单以原卡和 workspace_issue_queue 的领取、恢复、验收回执为准。自领定时只调用一次 poll，只在 claimed 或 resume 时执行原单。仅从已配置的路线领取已授权版本。领取后用 workspace_task 更新，适用时按现行审批运行、下载或发送。僵住时查原任务和作业号。',
+    githubQueue?.pairedReceiptPilot && '双单试点仅按宿主定时投递执行。Worker 每轮一次 poll，只读核查原卡并更新证据。独立验收人每轮一次 review_next，复算后退回或 accept，验收通过同轮用新版本 publish 固定回执并关闭原卡。idle 静默结束。禁止自行建定时、代领或发信。',
+    queue && !githubQueue?.pairedReceiptPilot && !githubQueue?.readOnlyPilot && !githubQueue?.acceptedReceiptPilot && 'GitHub 工作单以原卡和 workspace_issue_queue 的领取、恢复、验收回执为准。自领定时只调用一次 poll，只在 claimed 或 resume 时执行原单。仅从已配置的路线领取已授权版本。领取后用 workspace_task 更新，适用时按现行审批运行、下载或发送。僵住时查原任务和作业号。',
     teamApproval && '有明确的委派许可和可并行任务时，用 workspace_team 把分工挂到同一个 workspace_task。看板只记录计划。启动、消息和中断由宿主审批。',
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')
@@ -173,7 +174,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.2', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.3', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],

@@ -40,6 +40,7 @@ export function githubIssues(repository, tokenEnv) {
     comments: (number, signal) => pages(`${root}/${number}/comments`, {}, signal),
     viewer: signal => request('/user', signal),
     comment: (number, body, signal) => request(`${root}/${number}/comments`, signal, 'POST', { body }),
+    close: (number, signal) => request(`${root}/${number}`, signal, 'PATCH', { state: 'closed', state_reason: 'completed' }),
     async syncLabel(number, labels, desired, current, signal) {
       if (!current.includes(desired)) await request(`${root}/${number}/labels`, signal, 'POST', { labels: [desired] })
       for (const label of labels.filter(name => name !== desired && current.includes(name))) {

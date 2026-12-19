@@ -97,21 +97,32 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   const repository = remote.toLowerCase()
   const approvers = new Set(approverIds)
-  const receiptOnly = acceptedReceiptPilot !== undefined
-  const pin = receiptOnly ? acceptedReceiptPilot : readOnlyPilot
+  const pair = config.pairedReceiptPilot
+  const paired = pair !== undefined
+  if (paired && (!Array.isArray(pair) || pair.length !== 2 || !pair[0] || !pair[1] ||
+      acceptedReceiptPilot !== undefined || pair[0].issue === pair[1].issue ||
+      pair[0].comment === pair[1].comment || pair[0].account !== pair[1].account ||
+      pair[0].expiresAt !== pair[1].expiresAt || pair[0].route !== pair[1].route)) {
+    throw new Error('双单试点须单独绑定两个不同工单，共用账号、线路和截止时间。')
+  }
+  const receiptOnly = paired || acceptedReceiptPilot !== undefined
+  const pin = paired ? pair[0] : receiptOnly ? acceptedReceiptPilot : readOnlyPilot
   if (receiptOnly && (readOnlyPilot !== undefined || !writeBack || reviewerSession === supervisorSession ||
       routes.size !== 1 || [...routes.values()][0].length !== 1)) {
-    throw new Error('单卡回执试点须单独启用，明确设置 writeBack，一名执行者和独立验收会话。')
+    throw new Error('回执试点须单独启用，明确设置 writeBack，一名执行者和独立验收会话。')
   }
   const pilot = pin === undefined ? undefined : Object.freeze({ ...pin })
-  if (pilot && (writeBack !== receiptOnly || issueLabel !== 'dsh:queue-pilot' ||
+  const pins = paired ? pair.map(p => Object.freeze({ ...p })) : pilot ? [pilot] : []
+  const pinFor = number => pins.find(p => p.issue === number)
+  const pairKey = paired ? sha(JSON.stringify(pins.map(p => [p.issue, p.revision, p.comment]))) : undefined
+  for (const pilot of pins) if (writeBack !== receiptOnly || issueLabel !== 'dsh:queue-pilot' ||
       !Number.isSafeInteger(pilot.issue) || pilot.issue < 1 ||
       !Number.isSafeInteger(pilot.comment) || pilot.comment < 1 ||
       !/^sha256:[a-f0-9]{64}$/u.test(pilot.revision) || !routes.has(pilot.route) ||
       !approvers.has(pilot.account) || typeof pilot.expiresAt !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(pilot.expiresAt) ||
       !Number.isFinite(Date.parse(pilot.expiresAt)) ||
-      Date.parse(pilot.expiresAt) > Date.now() + 24 * 3600_000)) {
+      Date.parse(pilot.expiresAt) > Date.now() + 24 * 3600_000) {
     throw new Error('试点须绑定专用标签、账号、工单、线路、版本、批准评论和 24 小时内的 UTC 截止时间。只读试点禁止写回。')
   }
   const { localDrill = false, drillSchedule = false } = config
@@ -169,8 +180,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   async function existing(files, number, signal) {
     return readWorkspaceTask(ctx, files, taskId(repository, number), signal, { optional: true })
   }
-  async function inspect(number, signal, { previewOnly = false, skipInvalid = false } = {}) {
-    if (pilot && number !== pilot.issue) throw new Error('超出单卡试点范围。')
+  async function inspect(number, signal, { previewOnly = false, skipInvalid = false, checkClosed = false } = {}) {
+    const pilot = pinFor(number)
+    if (pins.length && !pilot) throw new Error('超出单卡试点范围。')
     const [issue, actor] = await Promise.all([client.issue(number, signal), client.viewer(signal)])
     if (!Number.isSafeInteger(actor?.id)) throw new Error('无法识别 GitHub 凭据所属账号。')
     const independentIdentity = !approvers.has(actor.id)
@@ -187,8 +199,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       throw error
     }
     const comments = await client.comments(number, signal)
-    const approval = issue.state === 'open' ? latestApproval(comments, approvers, plan) : { state: 'closed' }
-    const pinned = pilot && actor.id === pilot.account && plan.revision === pilot.revision &&
+    const approval = issue.state === 'open' || (paired && checkClosed && issue.state === 'closed') ? latestApproval(comments, approvers, plan) : { state: 'closed' }
+    const pinned = pilot && (!paired || issue.body.includes('仅允许独立验收通过且核对证据后由双单试点插件发布固定回执并关闭本单。')) &&
+      actor.id === pilot.account && plan.revision === pilot.revision &&
       plan.route === pilot.route && approval.comment_id === pilot.comment &&
       comments.some(c => c.id === pilot.comment && c.user?.id === pilot.account) &&
       Date.now() < Date.parse(pilot.expiresAt)
@@ -196,8 +209,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     return { issue, plan, approval, comments, actor, independentIdentity, pinned }
   }
   function requireReady(record, snapshot) {
+    const pilot = pinFor(snapshot.plan.issue_number)
     if (snapshot.approval.state !== 'ready' ||
-        (record && (Boolean(record.github?.read_only_pilot) !== Boolean(pilot) ||
+        (record && (record.github?.pair_key !== pairKey || Boolean(record.github?.read_only_pilot) !== Boolean(pilot) ||
           Boolean(record.github?.accepted_receipt_only) !== receiptOnly ||
           (pilot && (record.github.approval_comment_id !== pilot.comment ||
             record.github.expires_at !== pilot.expiresAt)))) || (record && (!samePlan(record, snapshot.plan) || record.assignment.route !== snapshot.plan.route))) {
@@ -311,6 +325,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       github: { repository, issue_number: number, url: plan.url, plan_revision: plan.revision,
         ...(pilot ? { read_only_pilot: true, expires_at: pilot.expiresAt } : {}),
         ...(receiptOnly ? { accepted_receipt_only: true } : {}),
+        ...(paired ? { pair_key: pairKey } : {}),
         approval_comment_id: approval.comment_id, approved_by: approval.actor },
     }
     const target = await workspaceTaskPath(ctx, files, task_id, exec.signal)
@@ -325,6 +340,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     requireReady(record, snapshot)
     text(args.note, '验收备注', 800)
     if (args.action === 'accept') {
+      if (paired && record.checkpoint?.criterion_result !== 'met') throw new Error('双单试点未达标，请退回原单。')
       const evidence = record.checkpoint?.evidence
       if (!evidence?.length) throw new Error('任务缺少可回查的验收证据。')
       for (const entry of evidence) {
@@ -344,6 +360,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
   }
   // One pinned card, one reviewed result. Never publish user-supplied notes, paths or session IDs.
   async function acceptedReceipt(files, record, id, note) {
+    const pilot = pinFor(record.github.issue_number)
     const owner = routes.get(pilot.route)[0]
     const proof = record.checkpoint?.evidence
     if (id !== reviewerSession || record.github_review?.by !== id || record.updated_by !== id ||
@@ -357,10 +374,30 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     for (const entry of proof) {
       if ((await files.read(entry.path)).sha256 !== entry.sha256) throw new Error('验收证据发生变化。')
     }
-    return ['DSH 单卡试点 · 已验收（不证明自动触发）',
+    return [paired ? 'DSH 双单试点 · 独立验收通过' : 'DSH 单卡试点 · 已验收（不证明自动触发）',
       `领取者 · ${names.get(owner) ?? 'Worker'}`, `验收者 · ${names.get(id) ?? 'Reviewer'}`,
       `原单 #${pilot.issue} · ${pilot.revision}`, `任务 ${record.task_id} · 版本 ${record.revision}`,
       ...[...new Set(proof.map(entry => entry.sha256))].sort().map(hash => `证据 SHA256 · ${hash}`)].join('\n')
+  }
+  // Re-read the remote pin and exact receipt both before closing and before advancing.
+  async function checkPairReceipt(files, record, signal, state) {
+    const number = record.github.issue_number
+    const current = await inspect(number, signal, { checkClosed: true })
+    requireReady(record, current)
+    const receipt = await acceptedReceipt(files, record, reviewerSession)
+    const pub = record.github_publication
+    const marker = `<!-- dsh-workspace:${record.task_id}:${record.revision} -->`
+    const matches = current.comments.filter(c => c.user?.id === current.actor.id && c.body?.startsWith(marker))
+    if (current.issue.state !== state || pub?.revision !== record.revision || pub.pending ||
+        matches.length !== 1 || matches[0].id !== pub.comment_id || matches[0].body !== marker + '\n' + receipt) {
+      throw new Error('双单试点状态或回执不一致，保留原任务核对。')
+    }
+  }
+  function assertPairActive() {
+    const policy = readPolicy()
+    if (policy.maxActive !== 1 || !policy.workers.includes(routes.get(pilot.route)[0])) {
+      throw new Error('双单试点已停用或并发配置异常。')
+    }
   }
   async function publish(found, files, snapshot, id, exec, note) {
     if (!writeBack && !localDrill) throw new Error('当前试点未启用 GitHub 状态写回。')
@@ -368,6 +405,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     requireReady(record, snapshot)
     const number = record.github.issue_number
     const receipt = receiptOnly ? await acceptedReceipt(files, record, id, note) : undefined
+    if (paired) assertPairActive()
+    if (paired && record.github_publication?.closing) throw new Error('关单结果待核，禁止重复发送。')
+    if (paired && record.github_publication?.closed) throw new Error('原单已重开，不自动再次关闭。')
     if (activePublications.has(number)) throw new Error('该工作单正在写回。稍后用相同版本核对。')
     if (note !== undefined) text(note, '公开回执备注', 800)
     activePublications.add(number)
@@ -423,9 +463,26 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         return { status: 'revision_advanced', revision: latest.record.revision, comment: comment.html_url }
       }
       if (!receiptOnly) await client.syncLabel(number, STATUS_LABELS, desired, labelNames(snapshot.issue), exec.signal)
-      await writeWorkspaceTask(ctx, target, { ...latest.record,
-        github_publication: { revision: record.revision, pending: false, comment_id: comment.id } },
-      { kind: 'replaceIfVersion', version: latest.stat.version }, exec)
+      let version = latest.stat.version
+      const publication = { revision: record.revision, pending: false, comment_id: comment.id }
+      if (paired) {
+        const posted = { ...latest.record, github_publication: publication }
+        await checkPairReceipt(files, posted, exec.signal, 'open')
+        assertPairActive()
+        await writeWorkspaceTask(ctx, target, { ...posted, github_publication: { ...publication, closing: true } },
+          { kind: 'replaceIfVersion', version }, exec)
+        const closing = await existing(files, number, exec.signal)
+        if (!closing.record.github_publication?.closing || closing.record.revision !== record.revision) {
+          throw new Error('关单记录异常，请核对原卡。')
+        }
+        version = closing.stat.version
+        const closed = await client.close(number, exec.signal)
+        if (closed.number !== number || closed.state !== 'closed') throw new Error('关单响应异常，核对原卡。')
+        await checkPairReceipt(files, posted, exec.signal, 'closed')
+        publication.closed = true
+      }
+      await writeWorkspaceTask(ctx, target, { ...latest.record, github_publication: publication },
+        { kind: 'replaceIfVersion', version }, exec)
       return { status: localDrill ? 'simulated' : 'published', issue: record.github.url, comment: comment.html_url, revision: record.revision }
     } finally {
       activePublications.delete(number)
@@ -436,7 +493,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     let skipped = 0
     for (const record of records) {
       if (record.stage !== 'ready_for_review' || record.github?.repository !== repository ||
-          (pilot && record.github.issue_number !== pilot.issue)) continue
+          (pilot && !pinFor(record.github.issue_number))) continue
       const snapshot = await inspect(record.github.issue_number, exec.signal, { skipInvalid: true })
       if (!snapshot) { skipped++; continue }
       try { requireReady(record, snapshot) } catch { skipped++; continue }
@@ -480,7 +537,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     return { status: 'idle', reason: 'no_ready_card', checked: budget }
   }
   function schedulePlan(id, policy) {
-    if (receiptOnly) throw new Error('单卡回执试点不生成定时计划。')
+    if (receiptOnly) throw new Error('回执试点不生成定时计划。')
     const qa = id === reviewerSession && id !== supervisorSession
     if (!qa && (!policy.workers.includes(id) || !policy.maxActive || (!pilot && !autoScan))) {
       throw new Error('该会话未启用定时自领或独立验收。')
@@ -525,7 +582,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         return plan
       }
       if (args.action === 'policy') {
-        return { ...policy, simulation: localDrill, write_back: receiptOnly ? 'accepted_receipt_only' : writeBack ? 'status' : 'off', scan: pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+        return { ...policy, simulation: localDrill, write_back: paired ? 'paired_receipt_close' : receiptOnly ? 'accepted_receipt_only' : writeBack ? 'status' : 'off', scan: pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
@@ -544,9 +601,20 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         if (last !== undefined && Date.now() - last < policy.pollMinutes * 60_000) return { status: 'idle', reason: 'poll_throttled' }
         recentPolls.set(id, Date.now())
         if (!pilot) return scan(files, id, exec, policy)
-        const snapshot = await inspect(pilot.issue, signal)
+        let number = pilot.issue
+        if (paired) {
+          assertPairActive()
+          for (const p of pins) {
+            number = p.issue
+            const previous = (await existing(files, number, signal))?.record
+            if (!previous?.github_publication?.closed) break
+            await checkPairReceipt(files, previous, signal, 'closed')
+            if (p === pins[1]) return { status: 'idle', reason: 'pair_complete' }
+          }
+        }
+        const snapshot = await inspect(number, signal)
         if (snapshot.approval.state !== 'ready') return { status: 'idle', reason: snapshot.approval.state }
-        const prior = (await existing(files, pilot.issue, signal))?.record
+        const prior = (await existing(files, number, signal))?.record
         if (!prior) return claim(files, id, exec, snapshot)
         requireReady(prior, snapshot)
         if (prior.assignment.owner_session !== id) return { status: 'idle', reason: 'owned_by_peer' }
@@ -557,7 +625,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         const issues = await client.issues(issueLabel, signal)
         const items = []
         for (const issue of issues) {
-          if (issue.pull_request || (pilot && issue.number !== pilot.issue)) continue
+          if (issue.pull_request || (pilot && !pinFor(issue.number))) continue
           let route
           try { route = planFromIssue(repository, issue, routes).route } catch (error) {
             if (id === supervisorSession) items.push({ issue: issue.number, title: issue.title,
@@ -589,8 +657,9 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
       const snapshot = await inspect(number, signal, { previewOnly: args.action === 'preview' })
       if (!observers.has(id) && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
       if (args.action === 'preview') return { ...snapshot.plan, approval: snapshot.approval,
-        connection: snapshot.pinned ? (receiptOnly ? 'same_account_accepted_receipt' : 'same_account_read_only_pilot') : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
+        connection: snapshot.pinned ? (paired ? 'same_account_paired_receipts' : receiptOnly ? 'same_account_accepted_receipt' : 'same_account_read_only_pilot') : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
         ready_command: `/dsh ready ${snapshot.plan.revision}` }
+      if (paired && args.action === 'claim') throw new Error('双单试点仅允许顺序 poll。')
       if (args.action === 'claim') return claim(files, id, exec, snapshot)
       const found = await existing(files, number, signal)
       if (!found || found.record.revision !== args.revision) {
@@ -633,7 +702,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
     if (pilot && (workers.has(exec.agent?.session?.id) || (reviewerSession !== supervisorSession && exec.agent?.session?.id === reviewerSession))) {
       const allowed = ['read', 'workspace_issue_queue', 'workspace_session_identity'].includes(exec.name) ||
         (exec.name === 'workspace_task' && ['read', 'update'].includes(exec.arguments?.action) &&
-          exec.arguments.task_id === taskId(repository, pilot.issue))
+          pins.some(p => exec.arguments.task_id === taskId(repository, p.issue)))
       if (!allowed) return { reason: '只读试点会话仅可读取、领取及记录原单。请使用独立测试会话。',
         info: { name: 'WorkspacePilot', code: 'PILOT_READ_ONLY' } }
     }

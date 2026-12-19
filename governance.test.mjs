@@ -1373,6 +1373,21 @@ function queueFixture(t, options = {}) {
     assert.equal(u.origin, 'https://api.github.com')
     const m = init.method
     if (u.pathname === '/user' && m === 'GET') return Response.json(api.viewer)
+    if (api.pair && m === 'PATCH') {
+      const card = u.pathname.endsWith('/issues/51') ? issue : api.second
+      assert.equal(u.pathname, '/repos/owner/workspace/issues/' + card.number)
+      assert.deepEqual(JSON.parse(init.body), { state: 'closed', state_reason: 'completed' })
+      api.closed.push(card.number)
+      if (api.failClose) throw new Error('close uncertain')
+      card.state = 'closed'
+      return Response.json(card)
+    }
+    if (api.pair && m === 'POST' && u.pathname.endsWith('/issues/53/comments')) {
+      api.posts++
+      const result = { id: 31, user: api.viewer, body: JSON.parse(init.body).body, html_url: 'https://github.com/owner/workspace/issues/53#issuecomment-31' }
+      api.secondComments.push(result)
+      return Response.json(result)
+    }
     if (m === 'GET' && api.unapproved && /issues\/6[0-4](?:\/comments)?$/u.test(u.pathname)) {
       return Response.json(u.pathname.endsWith('/comments') ? [] : { ...issue, number: Number(u.pathname.slice(-2)) })
     }
@@ -2433,4 +2448,123 @@ test('receipt-only pool works beside an occupied fixed role without changing its
   assert.equal(read.assignment.route, 'audit')
   assert.throws(() => apply(fixture().ctx, { ...pictureRouting, imagePermitRoute: 'picture',
     taskRouting: { ...pictureRouting.taskRouting, receiptOnlyRoutes: ['picture'] } }), /不能兼任/)
+})
+
+async function pairFixture(t) {
+  const q = queueFixture(t)
+  q.api.viewer = { id: 101, login: 'reviewer' }
+  q.api.pair = true
+  q.api.closed = []
+  q.issue.body += '\n仅允许独立验收通过且核对证据后由双单试点插件发布固定回执并关闭本单。'
+  const first = await q.authorize()
+  await secondCard(q)
+  q.issue.labels[0].name = q.config.issueLabel = 'dsh:queue-pilot'
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString().split('.')[0] + 'Z'
+  const pins = [first, q.api.secondComments[0]].map((c, i) => ({
+    issue: i ? 53 : 51, route: 'picture', account: 101, comment: c.id, expiresAt, revision: c.body.split(' ').at(-1),
+  }))
+  const config = enableReceipt(q)
+  delete config.acceptedReceiptPilot
+  q.config = { ...config, pairedReceiptPilot: pins }
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  save({ workers: ['target'], cooldownMinutes: 0 })
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const poll = () => { now += 310000; return q.run('poll') }
+  async function submit(issue) {
+    const { task } = await poll()
+    assert.equal(task.github.issue_number, issue)
+    q.put('fixture.md', { verified: true })
+    await q.runTool('workspace_task', { action: 'update', task_id: task.task_id, revision: task.revision,
+      stage: 'ready_for_review', progress: 'Read fixture', next: 'Check', checkpoint: { scope: task.subject,
+        observation: 'Read', continuation: 'criterion_checked', criterion_result: 'met',
+        evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] } }, { from: 'target' })
+    const ready = await q.run('review_next', 'qa')
+    assert.equal(ready.task.github.issue_number, issue)
+    await q.run('accept', 'qa', { issue, revision: ready.task.revision, note: 'Reviewed' })
+  }
+  return { ...q, poll, submit, save }
+}
+
+test('paired receipts advance only after independent publication and verified closure, including a reload', async t => {
+  const q = await pairFixture(t)
+  assert.equal((await q.run('policy')).write_back, 'paired_receipt_close')
+  await assert.rejects(q.run('claim', 'target', { issue: 53 }), /顺序/)
+  await assert.rejects(q.run('preview', 'target', { issue: 52 }), /范围/)
+  for (const issue of [51, 53]) {
+    await q.submit(issue)
+    const args = { issue, revision: 3 }
+    assert.equal((await q.poll()).reason, 'accepted')
+    await assert.rejects(q.run('publish', 'target', args), /仅独立/)
+    await assert.rejects(q.run('publish', 'qa', { ...args, note: 'extra' }), /不附备注/)
+    assert.equal((await q.run('publish', 'qa', args)).status, 'published')
+    apply(q.ctx, { githubQueue: q.config })
+  }
+  assert.equal((await q.poll()).reason, 'pair_complete')
+  assert.deepEqual(q.api.closed, [51, 53])
+  assert.equal(q.api.posts, 2)
+  assert.deepEqual(q.api.labels, [])
+  q.issue.state = 'open'
+  await assert.rejects(q.poll(), /状态或回执/)
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /重开/)
+})
+
+test('paired receipts stop on pause, uncertain close or changed receipt, without duplicate writes', async t => {
+  const q = await pairFixture(t)
+  await q.submit(51)
+  q.save({ workers: [] })
+  const send = () => q.run('publish', 'qa', { revision: 3 })
+  await assert.rejects(send(), /已停用/)
+  assert.equal(q.api.posts, 0)
+  q.save({ workers: ['target'], cooldownMinutes: 0 })
+  q.api.failClose = true
+  await assert.rejects(send(), /close uncertain/)
+  await assert.rejects(send(), /关单结果待核/)
+  assert.equal((await q.poll()).reason, 'accepted')
+  assert.deepEqual(q.api.closed, [51])
+  assert.equal(q.api.posts, 1)
+})
+
+test('paired receipts reject revoked approval, repeated pins or mixed pilot modes', async t => {
+  const q = await pairFixture(t)
+  const [a, b] = q.config.pairedReceiptPilot
+  for (const extra of [{ pairedReceiptPilot: [a, a] }, { pairedReceiptPilot: [a] },
+    { pairedReceiptPilot: [a, { ...b, account: 99 }] }, { readOnlyPilot: a }, { acceptedReceiptPilot: a }, { autoScan: true }]) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, ...extra } }), /试点|autoScan/)
+  }
+  apply(q.ctx, { githubQueue: q.config })
+  await q.submit(51)
+  q.addComment('/dsh pause')
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /未授权/)
+  assert.equal((await q.poll()).reason, 'paused')
+  assert.equal(q.api.posts, 0)
+  assert.deepEqual(q.api.closed, [])
+})
+
+test('a lost receipt response is reconciled without a second comment, edits block advancement', async t => {
+  const q = await pairFixture(t)
+  await q.submit(51)
+  q.api.lost = 'after'
+  const publish = () => q.run('publish', 'qa', { revision: 3 })
+  await assert.rejects(publish(), /lost after/)
+  assert.deepEqual(q.api.closed, [])
+  assert.equal((await q.poll()).reason, 'accepted')
+  assert.equal((await publish()).status, 'published')
+  assert.equal(q.api.posts, 1)
+  q.comments.at(-1).body += ' changed'
+  await assert.rejects(q.poll(), /状态或回执/)
+})
+
+test('changed evidence or edited second issue never permits a second claim', async t => {
+  const q = await pairFixture(t)
+  await q.submit(51)
+  q.put('fixture.md', { verified: false })
+  await assert.rejects(q.run('publish', 'qa', { revision: 3 }), /证据发生变化/)
+  assert.equal(q.api.posts, 0)
+  q.put('fixture.md', { verified: true })
+  await q.run('publish', 'qa', { revision: 3 })
+  q.api.second.body += ' changed'
+  assert.equal((await q.poll()).reason, 'changed')
+  assert.deepEqual(q.api.closed, [51])
 })
