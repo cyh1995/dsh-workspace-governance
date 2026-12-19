@@ -194,6 +194,8 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       if (args.action === 'capacity' && routing?.capacity) return routing.capacity(files, exec)
+      const limited = routing?.receiptOnly(exec.agent)
+      if (limited) routing.checkReceipt(exec.agent, args)
       const creating = args.action === 'start'
       const id = creating ? randomUUID() : args.task_id
       let target
@@ -207,6 +209,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         const existing = await readWorkspaceTask(ctx, files, id, signal)
         target = existing.target
         prior = existing.record
+        if (limited) routing.checkReceipt(exec.agent, args, prior)
         if (args.action === 'read') return readReceipt(files, prior, signal)
         if (args.revision === undefined) throw new Error('请先用 workspace_task read 读取原单，再传最新 revision。')
         if (prior.revision !== args.revision) throw new Error('任务已更新，请先读取新版本。')

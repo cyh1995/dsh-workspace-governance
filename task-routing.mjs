@@ -41,6 +41,13 @@ export function taskRouting(ctx, workspaceRoot, config) {
   }
   const targets = new Map(entries)
   const capacity = config.pools === undefined ? undefined : routingCapacity(ctx, workspaceRoot, targets, config.pools)
+  const { receiptOnlyRoutes = [] } = config
+  if (!Array.isArray(receiptOnlyRoutes) || receiptOnlyRoutes.some(key => !targets.has(key)) ||
+      new Set(receiptOnlyRoutes).size !== receiptOnlyRoutes.length) {
+    throw new Error('receiptOnlyRoutes 只接受不重复的固定角色名。')
+  }
+  // A second alias must never restore write tools to the same session.
+  const restricted = new Set(receiptOnlyRoutes.map(key => targets.get(key)))
   const workerTools = new Set(workerOnlyTools)
   const live = id => ctx.get('agents')?.get(id)
   const verifiedSession = (agent, id) => Boolean(id && agent?.session?.id === id && live(id) === agent)
@@ -113,7 +120,25 @@ export function taskRouting(ctx, workspaceRoot, config) {
       task_revision: revision, assigned_at: new Date().toISOString() }
   }
 
+  function receiptOnly(agent) {
+    return restricted.has(agent?.session?.id) || restricted.has(agent?.id)
+  }
+
+  function checkReceipt(agent, args, record) {
+    const id = agent?.session?.id
+    if (!verifiedSession(agent, id) || !restricted.has(id) ||
+        !['read', 'claim', 'bind', 'update', 'notify'].includes(args.action) || args.links !== undefined) {
+      throw new Error('核查会话只能读取、领取和回执自己的固定任务。')
+    }
+    if (record && (record.github || record.assignment?.owner_session !== id ||
+        record.assignment.assigned_by !== supervisorSession || targets.get(record.assignment.route) !== id ||
+        !record.assignment.dispatch_call_id || record.links?.trial_id)) {
+      throw new Error('仅可操作本会话已派发的普通固定任务。')
+    }
+  }
+
   return {
+    receiptOnly, checkReceipt,
     keys: [...targets.keys(), ...(capacity?.names ?? [])],
     poolNames: capacity?.names,
     resume: capacity?.resume,
@@ -157,6 +182,17 @@ export function taskRouting(ctx, workspaceRoot, config) {
     notify: config.notifySupervisor ? notify : undefined,
     sendField: adapter.field,
     executionDenial(exec) {
+      if (receiptOnly(exec.agent)) {
+        const id = exec.agent?.session?.id
+        if (restricted.has(id) && verifiedSession(exec.agent, id)) {
+          if (['read', 'workspace_session_identity'].includes(exec.name)) return
+          if (exec.name === 'workspace_task') {
+            try { checkReceipt(exec.agent, exec.arguments); return } catch { /* Deny below. */ }
+          }
+        }
+        return { reason: '核查会话仅允许读取、查询身份和处理已派给本人的固定任务。',
+          info: { name: 'WorkspaceTaskRouting', code: 'RECEIPT_ONLY' } }
+      }
       const trialExecution = exec.name === 'workspace_comfy_trial'
         && ['fetch', 'run'].includes(exec.arguments?.action)
       if (exec.agent?.session?.id !== supervisorSession || (!trialExecution && !workerTools.has(exec.name))) return

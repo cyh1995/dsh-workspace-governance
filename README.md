@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.1
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.2
 ```
 
-`v0.5.1` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.2` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -93,6 +93,22 @@ taskRouting:
 4. 同一人手上的任务转到等待、阻塞、交接或待验后，确认会话空闲即可再接单。原任务要恢复时先检查当前占用。主管回执可沿用下节的通知配置。插件不会自行发送待派单、启动定时任务、创建会话或更换已分配任务的负责人。
 
 本例的 production 保留固定路由，不受池调度。验收独立性、单 GPU、同一文件写入或前置依赖由调用者和原有资源控制负责。不要把独立验收人与被验任务的执行人混在一个池。GitHub 自领名单与配额独立，避免多个宿主、自动领单和固定派单同时给同一会话分配工作。
+
+### 限制只核查材料和提交回执的会话
+
+v0.5.2 新增可选的 `taskRouting.receiptOnlyRoutes`。例如在已有 `taskRouting` 下合入以下字段。保留主管、其他路由和既有审批配置。
+
+```yaml
+routes:
+  audit: '<独立核查会话 ID>'
+pools:
+  checks: [audit]
+receiptOnlyRoutes: [audit]
+```
+
+该项绑定真实会话，其别名也受限。只允许宿主 `read`、`workspace_session_identity` 和已派给本人的固定任务 `workspace_task` 的 read、claim、bind、update、notify。回报只沿用已启用的固定通知。工具检查拒绝通用终端、编辑、自由发送、定时任务、自领、试验和未列出的其他工具。不能与生产许可或 GitHub 队列角色复用。主管用 `workspace_session_identity` 的 details 查看 `diagnostics.receipt_only_routes`，用 capacity 检查该会话是否可以接单。
+
+这是 DSH 工具调用限制。宿主仍须约束可读目录、凭据和文件权限。纯只读沙箱无法持久化领取和回执，需保留原受管任务记录的写入能力。禁止为此给通用写入工具或完全访问权限。隔离测试先用 `node --test governance.test.mjs index.test.mjs`，确认现场版本和限制生效后再给新会话派单。升级前的插件无法识别该配置。
 
 ### 交付与通知
 

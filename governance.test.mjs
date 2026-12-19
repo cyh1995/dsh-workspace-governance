@@ -2372,3 +2372,65 @@ test('explicit non-pool routes keep the original recipient even when a pool is i
   assert.equal(t.assignment.requested_route, undefined)
   assert.equal((await f.start('checks')).dispatch.session, 'peer')
 })
+
+test('receipt-only session can claim and report its own fixed task but cannot edit another record', async () => {
+  const f = pooled(undefined, { receiptOnlyRoutes: ['first'], notifySupervisor: true })
+  const notices = []
+  f.agents.get('source').followup = async message => notices.push(message)
+  const worker = { from: 'target' }
+  const alias = await f.start('alias')
+  const other = await f.start('second')
+  const view = task => f.run('workspace_task', { action: 'read', task_id: task.task_id }, worker)
+  await assert.rejects(view(alias), /已派发/)
+  await assert.rejects(view(other), /已派发/)
+  const a = await deliverAndClaim(f, alias)
+  assert.equal((await view(alias)).revision, a.revision)
+  const unrelated = await f.run('workspace_task', { action: 'start', subject: 'Unassigned', goal: 'A',
+    stop: 'B', progress: 'C', next: 'D' })
+  const change = t => ({ action: 'update', task_id: t.task_id, revision: t.revision,
+    stage: 'ready_for_review', progress: 'Checked', next: 'Review' })
+  await assert.rejects(f.run('workspace_task', change(unrelated), worker), /已派发/)
+  await assert.rejects(f.run('workspace_task', { ...change(a), links: {} }, worker), /核查会话/)
+  const result = await f.run('workspace_task', change(a), worker)
+  assert.equal(result.notification.status, 'queued')
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.senderSessionId, 'target')
+  const identity = await f.run('workspace_session_identity', { details: true }, worker)
+  assert.deepEqual(identity.diagnostics.receipt_only_routes, ['first'])
+})
+
+test('receipt-only tool allowlist is enforced at all hooks without changing peers', async () => {
+  const f = pooled(undefined, { receiptOnlyRoutes: ['alias'] })
+  for (const name of ['pwsh','bash','write','edit','download','session_send','session_reply',
+    'workspace_issue_queue','workspace_comfy_trial','workspace_image_permit','subagent','schedule_create',
+    'workspace_task','unknown_tool']) {
+    const exec = f.call(name, { action: 'start' }, { from: 'target' })
+    assert.equal((await f.pre(exec)).kind, 'deny')
+    assert.equal(f.guard(exec).info.code, 'RECEIPT_ONLY')
+    assert.equal((await f.dispatch(exec)).isError, true)
+  }
+  assert.equal(f.delivered.length, 0)
+  for (const name of ['read','workspace_session_identity','workspace_task']) {
+    const exec = f.call(name, { action: 'read' }, { from: 'target' })
+    assert.equal((await f.pre(exec)).kind, 'allow')
+    assert.equal(f.guard(exec), undefined)
+  }
+  assert.equal(f.guard(f.call('bash', {}, { from: 'peer' })), undefined)
+  assert.throws(() => pooled(undefined, { receiptOnlyRoutes: ['offline'] }), /receiptOnlyRoutes/)
+  assert.throws(() => pooled(undefined, { receiptOnlyRoutes: ['unknown'] }), /receiptOnlyRoutes/)
+})
+
+test('receipt-only pool works beside an occupied fixed role without changing its route', async () => {
+  const f = pooled(undefined, { routes: { compute: 'target', audit: 'peer' },
+    pools: { checks: ['audit'] }, receiptOnlyRoutes: ['audit'] })
+  const original = await deliverAndClaim(f, await f.start('compute'))
+  const report = await deliverAndClaim(f, await f.start('checks'))
+  assert.equal(report.assignment.owner_session, 'peer')
+  assert.equal((await f.start('checks')).dispatch_status, 'deferred')
+  const record = await f.run('workspace_task', { action: 'read', task_id: original.task_id })
+  assert.deepEqual(record.assignment, original.assignment)
+  const read = await f.run('workspace_task', { action: 'read', task_id: report.task_id }, { from: 'peer' })
+  assert.equal(read.assignment.route, 'audit')
+  assert.throws(() => apply(fixture().ctx, { ...pictureRouting, imagePermitRoute: 'picture',
+    taskRouting: { ...pictureRouting.taskRouting, receiptOnlyRoutes: ['picture'] } }), /不能兼任/)
+})
