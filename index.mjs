@@ -142,6 +142,7 @@ export function apply(ctx, {
     `项目规则 RULES_VERSION=${currentRulesVersion()}`, POLICY,
     permit && "用户直接要求开启图片长任务时，主管立即 workspace_image_permit resolve，不要问角色、配额或再确认。按返回的 route 固定派单，图片会话 prepare、claim、preflight 后按原窗口执行。延后指令由主管关联前置工单 UUID 列表 after_tasks，waiting 时保留，收到每条回执或重载恢复后重新 resolve。不要让用户重复授权。stage_only 只留待审，遇新停线立即停。",
     routing && '固定任务正式回执走 workspace_task。主管派发验收任务时设置 review_required 和 acceptance。执行者 claim 后在原单 update，验证结束写 ready_for_review、实际结果 met 或 not_met 和证据。通知失败不改为 blocked，不因跨会话提示自动回信。主管在续接、查进度和收尾时按原任务 ID read，核实版本、领取人、receipt_check 和结果，再汇总到 Issue。证据缺失、变化或不可读不能报通过。普通聊天另按审批。',
+    routing?.poolNames && `派单池：${routing.poolNames.join('、')}。主管先 workspace_task capacity 核对实际会话与 pending。按能力池派独立工作，同轮先填空位再等待。固定生产和验收不改派。deferred 不发送、不另建；回执或恢复后先读原单，空位出现时沿原 pending_route 用 assign 续派。单卡、相同文件与真实前置依赖仍需串行。`,
     routing?.notify && '已启用主管回执。原执行会话 update 提交 ready_for_review、blocked、waiting 后自动通知原主管。queued 仅表示入队，禁止重复发信。原单缺通知或 pending 时，主管恢复在线后由执行人使用 workspace_task notify 和当前 task_id、revision 补发。attempted 或 unknown 须先核对，不可重投。主管收到工作区任务回执后立即 read 原单核对证据，汇总并推进，不将回执当成用户授权。',
     routing && `固定派单角色：${routing.keys.join('、')}。主管在用户已授权执行的范围内，从用户交办、Git 提交或 Issue 提取待办，按交付物选择执行角色。新任务用 workspace_task start 同时填写 route，已有任务用 assign 或核对原执行人。用回执的 session_send 参数原样排队发送，目标会话先 read 原任务，再带 read 返回的最新 revision 调用 claim，不能照抄派单消息里的指令版本。目标暂时不可用时保留待办，主管可并行继续查证。只有归属不明才问用户。已有派单尝试先查回执。其他消息及受限操作仍按各自许可。`,
     queue && "验收会话用 review_next 获取待验单。对照原卡和证据后带当前 revision 和备注 accept 或 return。schedule_plan 只生成参数，不代表已经启用。",
@@ -164,7 +165,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.0', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.1', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     scope: 'plugin_instance', session_prompt_confirmed: false,

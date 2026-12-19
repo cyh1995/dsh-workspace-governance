@@ -2227,3 +2227,148 @@ test('pinned single receipt reconciles a lost response after reload without a se
   assert.equal(q.api.posts, 1)
   assert.deepEqual(q.api.labels, [])
 })
+
+function pooled(files, overrides = {}) {
+  const f = fixture({ files })
+  const dir = '/workspace/runtime/dsh-governance/tasks'
+  const stat = f.ctx.fs.stat
+  f.ctx.fs.stat = async path => path === dir ? { type: 'directory' } : stat(path)
+  f.ctx.fs.listDir = async path => {
+    assert.equal(path, dir)
+    return [...f.files.keys()].filter(key => key.startsWith(dir + '/'))
+      .map(key => ({ name: key.slice(dir.length + 1), type: 'file', version: f.files.get(key).version }))
+  }
+  f.agents.get('target').status = 'idle'
+  f.agents.set('peer', { id: 'peer', session: { id: 'peer', cwd: '/workspace' }, status: 'idle' })
+  const config = { supervisorSession: 'source', routes: { first: 'target', alias: 'target', second: 'peer' },
+    pools: { offline: ['first', 'second'] }, ...overrides }
+  apply(f.ctx, { crossSessionApproval: true, taskRouting: config })
+  f.start = (route = 'offline') => f.run('workspace_task', { action: 'start', route,
+    subject: 'Read a report', goal: 'Compare totals', stop: 'Read only', progress: 'Approved', next: 'Read' })
+  f.place = task => f.run('workspace_task', { action: 'assign', route: 'offline', task_id: task.task_id, revision: task.revision })
+  f.capacity = () => f.run('workspace_task', { action: 'capacity' })
+  return f
+}
+
+async function deliverAndClaim(f, t) {
+  const attempt = f.call('session_send', t.dispatch, { id: t.task_id })
+  assert.equal((await f.pre(attempt)).kind, 'allow')
+  assert.equal((await f.dispatch(attempt)).isError, false)
+  const { task_id } = t
+  const { revision } = await f.run('workspace_task', { action: 'read', task_id })
+  return f.run('workspace_task', { action: 'claim', task_id, revision }, { from: t.assignment.owner_session })
+}
+
+test('pool reserves concurrent assignments, survives reload, refills by the same task id', async () => {
+  const f = pooled()
+  const [a, b, c] = await Promise.all([f.start(), f.start(), f.start()])
+  assert.deepEqual([a.dispatch.session, b.dispatch.session], ['target', 'peer'])
+  assert.equal(a.assignment.requested_route, 'offline')
+  assert.equal(b.assignment.route, 'second')
+  assert.equal(c.dispatch_status, 'deferred')
+  assert.equal(c.assignment, undefined)
+  assert.equal(c.dispatch, undefined)
+  assert.equal((await f.place(c)).revision, c.revision)
+  assert.equal((await f.start('alias')).dispatch_status, 'deferred')
+  const first = await deliverAndClaim(f, a)
+  const second = await deliverAndClaim(f, b)
+  assert.ok(first.assignment.claimed_at && second.assignment.claimed_at)
+  const reloaded = pooled(f.files)
+  const state = await reloaded.capacity()
+  assert.equal(state.workers.length, 2)
+  assert.deepEqual(state.workers.map(w => w.state), ['occupied', 'occupied'])
+  assert.ok(state.pending.some(p => p.task_id === c.task_id))
+  assert.equal((await reloaded.place(c)).dispatch, undefined)
+  await reloaded.run('workspace_task', { action: 'update', stage: 'ready_for_review',
+    task_id: second.task_id, revision: second.revision, progress: 'Done', next: 'Review' }, { from: 'peer' })
+  const resumed = await reloaded.place(c)
+  assert.equal(resumed.dispatch.session, 'peer')
+  assert.equal(resumed.task_id, c.task_id)
+  assert.equal(resumed.pending_route, undefined)
+  assert.deepEqual((await reloaded.place(resumed)).dispatch, resumed.dispatch)
+  await deliverAndClaim(reloaded, resumed)
+  assert.equal(reloaded.delivered.length, 1)
+})
+
+test('pool respects unclaimed work, live activity, queued turns, archives and workspace', async () => {
+  const f = pooled()
+  const a = await f.start('first')
+  const attempt = f.call('session_send', a.dispatch)
+  assert.equal((await f.pre(attempt)).kind, 'allow')
+  await f.dispatch(attempt)
+  assert.equal((await f.capacity()).workers[0].active[0].state, 'sent_or_attempted')
+  const peer = f.agents.get('peer')
+  peer.status = 'running'
+  const b = await f.start()
+  assert.equal(b.dispatch_status, 'deferred')
+  peer.status = 'idle'
+  peer.inbox = { nextTurn: [{}] }
+  assert.equal((await f.place(b)).dispatch, undefined)
+  peer.inbox = {}
+  f.services.workspaceRegistry = { archivedSessionIds: ['peer'] }
+  assert.equal((await f.place(b)).dispatch, undefined)
+  f.services.workspaceRegistry.archivedSessionIds = []
+  peer.session.cwd = '/different'
+  assert.equal((await f.place(b)).dispatch, undefined)
+  peer.session.cwd = '/workspace'
+  f.agents.delete('peer')
+  assert.equal((await f.place(b)).dispatch, undefined)
+  f.agents.set('peer', peer)
+  assert.equal((await f.place(b)).dispatch.session, 'peer')
+  assert.equal((await f.start('alias')).dispatch, undefined)
+})
+
+test('only the supervisor sees capacity and only the selected owner can claim or notify', async () => {
+  const f = pooled(undefined, { notifySupervisor: true, sendAdapter: 'lzlrt' })
+  f.agents.get('target').status = 'running'
+  const notices = []
+  f.agents.get('source').followup = async m => notices.push(m)
+  await assert.rejects(f.run('workspace_task', { action: 'capacity' }, { from: 'target' }), /Supervisor/)
+  const task = await f.start()
+  assert.equal(task.dispatch.session_id, 'peer')
+  const a = await deliverAndClaim(f, task)
+  const args = { task_id: a.task_id, revision: a.revision }
+  await assert.rejects(f.run('workspace_task', { action: 'claim', ...args }, { from: 'target' }), /指定执行/)
+  await assert.rejects(f.run('workspace_task', { action: 'assign', route: 'first', ...args }), /改派/)
+  await f.run('workspace_task', { action: 'update', ...args, stage: 'waiting', progress: 'Pending', next: 'Wait' }, { from: 'peer' })
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.senderSessionId, 'peer')
+})
+
+test('invalid pools, alternate routes on deferred work and broken task files cannot bypass placement', async () => {
+  for (const pools of [{}, { first: ['second'] }, { team: ['other'] }, { team: ['alias', 'first'] }, { team: [] }]) {
+    assert.throws(() => pooled(undefined, { pools }), /池|pools/)
+  }
+  const f = pooled()
+  f.agents.get('target').status = 'running'
+  const pending = await f.start('first')
+  assert.equal(pending.dispatch_status, 'deferred')
+  await assert.rejects(f.place(pending), /原路线/)
+  const assigned = await f.start()
+  assert.equal(assigned.dispatch.session, 'peer')
+  f.put('runtime/dsh-governance/tasks/' + assigned.task_id + '.json', { revision: 0 })
+  await assert.rejects(f.start(), /版本无效/)
+})
+
+test('an old task cannot resume onto a newly occupied worker, including after an inactive cache hit', async () => {
+  const f = pooled()
+  const old = await deliverAndClaim(f, await f.start('first'))
+  const update = (t, stage) => f.run('workspace_task', { action: 'update', stage, task_id: t.task_id,
+    revision: t.revision, progress: 'Report', next: 'Read' }, { from: 'target' })
+  const wait = await update(old, 'waiting')
+  assert.equal((await f.capacity()).workers[0].state, 'idle')
+  const next = await deliverAndClaim(f, await f.start('first'))
+  await assert.rejects(update(wait, 'in_progress'), /占用/)
+  await update(next, 'ready_for_review')
+  await update(wait, 'in_progress')
+  assert.equal((await f.capacity()).workers[0].active[0].task_id, old.task_id)
+})
+
+test('explicit non-pool routes keep the original recipient even when a pool is idle', async () => {
+  const f = pooled(undefined, { pools: { checks: ['second'] } })
+  f.agents.get('target').status = 'running'
+  const t = await f.start('first')
+  assert.equal(t.dispatch.session, 'target')
+  assert.equal(t.assignment.requested_route, undefined)
+  assert.equal((await f.start('checks')).dispatch.session, 'peer')
+})

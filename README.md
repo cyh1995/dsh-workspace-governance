@@ -16,10 +16,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.0
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.1
 ```
 
-`v0.5.0` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.1` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -71,6 +71,28 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 1. 主管为已获交办的新任务用 `workspace_task start` 登记目标、停点和 `route`。登记与指定执行人在同一次写入完成，并返回派单参数。已有任务用 `assign` 配合当前 `revision`，并可读取它已有的执行人。
 2. 使用返回的 `dispatch` 参数调用 `session_send`。仅匹配已配置会话、任务版本和排队参数的首次投递，才按固定路由处理。插件在投递前记录尝试的调用 ID。
 3. 指定接收会话用 `read` 核对原任务，再用 `claim` 携带 read 返回的最新 revision 领取。投递时版本会递增，消息中的指令版本不能替代当前 revision。需确认投递时，沿任务 ID 核对原尝试和领取回执。
+
+### 让同类任务分给不同的空闲会话
+
+从 v0.5.1 起可在同一主管、同一宿主插件实例里配置 `taskRouting.pools`。默认关闭。以下片段替换上例中的 `taskRouting`。每个 ID 都指向一个已登记的真实会话，两个执行者都必须有权处理离线检查。
+
+```yaml
+taskRouting:
+  supervisorSession: '<主管 ID>'
+  routes:
+    audit_a: '<检查员 A ID>'
+    audit_b: '<检查员 B ID>'
+    production: '<固定执行者 ID>'
+  pools:
+    offline: [audit_a, audit_b]
+```
+
+1. 主管调用 `workspace_task {"action":"capacity"}`。按实际会话列出池成员、占用它的任务和版本、待派任务。归档、不在线、工作区不符、状态未知、宿主正在运行或收件箱有输入的会话都不会获选。旧任务仍在执行时先查原单，不按超时强行释放。
+2. 对两项独立的离线检查分别调用 `start`，都传 `route: "offline"`。插件按配置顺序选首个空闲会话，将实际角色写到 `assignment.route`，保留 `requested_route`。主管仍按返回的 `dispatch` 走首次投递。先派完可并行的工作，再等回执。
+3. 已分配未投递、已尝试投递和已领未交付的 `in_progress` 都占位。同一会话的其他角色名也受限。直接指定某个成员只选它本人。全忙时返回 `dispatch_status: "deferred"` 和原任务 ID，不生成消息。主管收到交付或恢复后再查 `capacity`，按 `pending` 中的原 ID 读取最新版本，用 `assign` 和原 `pending_route` 补位，不要再次 `start`。选择和落盘在单实例内串行，各任务可并行执行。
+4. 同一人手上的任务转到等待、阻塞、交接或待验后，确认会话空闲即可再接单。原任务要恢复时先检查当前占用。主管回执可沿用下节的通知配置。插件不会自行发送待派单、启动定时任务、创建会话或更换已分配任务的负责人。
+
+本例的 production 保留固定路由，不受池调度。验收独立性、单 GPU、同一文件写入或前置依赖由调用者和原有资源控制负责。不要把独立验收人与被验任务的执行人混在一个池。GitHub 自领名单与配额独立，避免多个宿主、自动领单和固定派单同时给同一会话分配工作。
 
 ### 交付与通知
 

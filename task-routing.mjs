@@ -1,4 +1,5 @@
 import { restoreRecipient } from './session-approval.mjs'
+import { routingCapacity } from './routing-capacity.mjs'
 import { randomUUID } from 'node:crypto'
 import { readWorkspaceTask, writeWorkspaceTask } from './tasks.mjs'
 import { workspaceFiles } from './workspace.mjs'
@@ -39,6 +40,7 @@ export function taskRouting(ctx, workspaceRoot, config) {
     throw new Error('workerOnlyTools 必须是工具确切名称，并保留任务登记和固定派单。')
   }
   const targets = new Map(entries)
+  const capacity = config.pools === undefined ? undefined : routingCapacity(ctx, workspaceRoot, targets, config.pools)
   const workerTools = new Set(workerOnlyTools)
   const live = id => ctx.get('agents')?.get(id)
   const verifiedSession = (agent, id) => Boolean(id && agent?.session?.id === id && live(id) === agent)
@@ -102,11 +104,8 @@ export function taskRouting(ctx, workspaceRoot, config) {
     return complete
   }
 
-  function assignableOwner(agent, route) {
+  function checkSupervisor(agent) {
     if (!verifiedSession(agent, supervisorSession)) throw new Error('固定派单由配置的 Supervisor 会话发起。')
-    const owner = targets.get(route)
-    if (!owner) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
-    return owner
   }
 
   function assignment(route, owner, revision) {
@@ -115,7 +114,46 @@ export function taskRouting(ctx, workspaceRoot, config) {
   }
 
   return {
-    keys: [...targets.keys()],
+    keys: [...targets.keys(), ...(capacity?.names ?? [])],
+    poolNames: capacity?.names,
+    resume: capacity?.resume,
+    capacity: capacity && ((files, exec) => {
+      checkSupervisor(exec.agent)
+      return capacity.serial(() => capacity.snapshot(files, exec))
+    }),
+    async place(args, prior, files, exec, persist) {
+      const { route } = args
+      checkSupervisor(exec.agent)
+      if (!targets.has(route) && !capacity?.candidates(route)) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
+      if (prior.stage !== 'in_progress' && !prior.assignment) throw new Error('待分配任务需处在 in_progress。')
+      if (prior.pending_route && prior.pending_route !== route) throw new Error('待派任务须沿用原路线。')
+      if (prior.assignment) {
+        const a = prior.assignment
+        if ((route !== a.route && route !== a.requested_route) || targets.get(a.route) !== a.owner_session) {
+          throw new Error('任务已分配，改派按现行交棒规则。')
+        }
+        return this.assignmentReceipt('assign', prior)
+      }
+      const select = async () => {
+        const selected = capacity ? await capacity.choose(route, files, exec) : route
+        const created = args.action === 'start'
+        if (!selected && capacity?.candidates(route)) {
+          const pending = prior.pending_route ? prior : { ...prior, pending_route: route,
+            revision: prior.revision + (created ? 0 : 1), updated_by: supervisorSession, updated_at: new Date().toISOString() }
+          if (pending !== prior) await persist(pending)
+          return { ...pending, dispatch_status: 'deferred' }
+        }
+        const owner = targets.get(selected)
+        const revision = prior.revision + (created ? 0 : 1)
+        const a = assignment(selected, owner, revision)
+        if (selected !== route) a.requested_route = route
+        const { pending_route, ...base } = prior
+        const assigned = created ? { ...base, assignment: a } : revised(base, a, supervisorSession)
+        await persist(assigned)
+        return this.assignmentReceipt('assign', assigned)
+      }
+      return capacity?.candidates(route) ? capacity.serial(select) : select()
+    },
     notify: config.notifySupervisor ? notify : undefined,
     sendField: adapter.field,
     executionDenial(exec) {
@@ -127,29 +165,15 @@ export function taskRouting(ctx, workspaceRoot, config) {
         info: { name: 'WorkspaceTaskRouting', code: 'SUPERVISOR_EXECUTION_DENIED' },
       }
     },
-    assignOnStart(record, route, exec) {
-      const owner = assignableOwner(exec.agent, route)
-      if (record.stage !== 'in_progress') throw new Error('待分配任务需处在 in_progress。')
-      return { ...record, assignment: assignment(route, owner, record.revision) }
-    },
-    changeAssignment(args, record, exec) {
+    claim(record, exec) {
       const prior = record.assignment
-      if (args.action === 'claim') {
-        const owner = prior?.owner_session
-        if (!verifiedSession(exec.agent, owner) || targets.get(prior?.route) !== owner || !prior?.dispatch_call_id) {
-          throw new Error('请由已派发任务的指定执行会话领取。')
-        }
-        if (prior.claimed_at) return record
-        if (record.stage !== 'in_progress') throw new Error('请先核对任务的当前状态和停点。')
-        return revised(record, { ...prior, claimed_at: new Date().toISOString() }, owner)
+      const owner = prior?.owner_session
+      if (!verifiedSession(exec.agent, owner) || targets.get(prior?.route) !== owner || !prior?.dispatch_call_id) {
+        throw new Error('请由已派发任务的指定执行会话领取。')
       }
-      const owner = assignableOwner(exec.agent, args.route)
-      if (prior) {
-        if (prior.route !== args.route || prior.owner_session !== owner) throw new Error('任务已分配，改派按现行交棒规则。')
-        return record
-      }
-      if (record.stage !== 'in_progress') throw new Error('仅可对已确认范围且正待分配的任务首次派单。')
-      return revised(record, assignment(args.route, owner, record.revision + 1), supervisorSession)
+      if (prior.claimed_at) return record
+      if (record.stage !== 'in_progress') throw new Error('请先核对任务的当前状态和停点。')
+      return revised(record, { ...prior, claimed_at: new Date().toISOString() }, owner)
     },
     assignmentReceipt(action, record) {
       const assignment = record.assignment

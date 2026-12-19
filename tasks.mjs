@@ -150,7 +150,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
     name: 'workspace_task',
     description: '按任务 ID 保存或恢复进度。重要任务可启用 review_required。用 required_reads 登记已授权的必读文件，普通 read 的实际结果用于核对。续接时用 bind 绑定当前回合。',
     properties: {
-      action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : []), ...(routing?.notify ? ['notify'] : [])] },
+      action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : []), ...(routing?.notify ? ['notify'] : []), ...(routing?.capacity ? ['capacity'] : [])] },
       ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'start 或 assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },
       revision: { type: 'integer', minimum: 1, description: 'claim、assign、update、bind、notify 均须传原单 read 返回的最新 revision，不是消息里的指令版本' },
@@ -193,6 +193,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         throw new Error('required_reads 随 start 或首次 update 登记。')
       }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
+      if (args.action === 'capacity' && routing?.capacity) return routing.capacity(files, exec)
       const creating = args.action === 'start'
       const id = creating ? randomUUID() : args.task_id
       let target
@@ -221,7 +222,9 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       if (args.action === 'assign' || args.action === 'claim') {
         if (prior.github) throw new Error('GitHub 工作单使用 workspace_issue_queue 领取。')
         if (!routing) throw new Error('当前 profile 未配置固定派单。')
-        const record = routing.changeAssignment(args, prior, exec)
+        if (args.action === 'assign') return routing.place(args, prior, files, exec,
+          record => writeWorkspaceTask(ctx, target, record, intent, exec))
+        const record = routing.claim(prior, exec)
         if (record !== prior) await writeWorkspaceTask(ctx, target, record, intent, exec)
         return routing.assignmentReceipt(args.action, record)
       }
@@ -279,6 +282,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
         review.trial_execution = await reviewLinkedTrial(prior, exec)
       }
       const record = {
+        ...(prior.pending_route ? { pending_route: prior.pending_route } : {}),
         ...(prior.assignment ? { assignment: prior.assignment } : {}),
         ...(prior.github ? { github: prior.github } : {}),
         ...(prior.github && prior.github_review ? { github_review: prior.github_review } : {}),
@@ -292,11 +296,13 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
       }
       if (creating && args.route !== undefined) {
         if (!routing) throw new Error('当前 profile 未配置固定派单。')
-        const assigned = routing.assignOnStart(record, args.route, exec)
-        await writeWorkspaceTask(ctx, target, assigned, intent, exec)
-        return routing.assignmentReceipt('assign', assigned)
+        return routing.place(args, record, files, exec,
+          assigned => writeWorkspaceTask(ctx, target, assigned, intent, exec))
       }
-      await writeWorkspaceTask(ctx, target, record, intent, exec)
+      const persist = () => writeWorkspaceTask(ctx, target, record, intent, exec)
+      if (routing?.resume && !prior.github && prior.assignment && prior.stage !== 'in_progress' && stage === 'in_progress') {
+        await routing.resume(prior.assignment.owner_session, files, exec, persist)
+      } else await persist()
       if (!record.github && routing?.notify && record.assignment?.claimed_at && CHECKPOINT_STAGES.has(stage)) {
         try { return await routing.notify(files, record, exec) }
         catch {
