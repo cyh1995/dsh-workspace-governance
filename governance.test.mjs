@@ -1384,7 +1384,7 @@ function queueFixture(t, options = {}) {
     }
     if (api.pair && m === 'POST' && u.pathname.endsWith('/issues/53/comments')) {
       api.posts++
-      const result = { id: 31, user: api.viewer, body: JSON.parse(init.body).body, html_url: 'https://github.com/owner/workspace/issues/53#issuecomment-31' }
+      const result = { id: 31 + api.posts, user: api.viewer, body: JSON.parse(init.body).body, html_url: 'https://github.com/owner/workspace/issues/53#issuecomment-31' }
       api.secondComments.push(result)
       return Response.json(result)
     }
@@ -1415,7 +1415,7 @@ function queueFixture(t, options = {}) {
       return new Response(null, { status: 204 })
     }
     if (u.pathname.endsWith('/issues')) {
-      assert.equal(u.searchParams.get('labels'), 'dsh:queue')
+      assert.equal(u.searchParams.get('labels'), api.expectedLabel ?? 'dsh:queue')
       return Response.json(api.list ?? [issue, { ...issue, number: 52, pull_request: {} }])
     }
     return Response.json(issue)
@@ -2567,4 +2567,118 @@ test('changed evidence or edited second issue never permits a second claim', asy
   q.api.second.body += ' changed'
   assert.equal((await q.poll()).reason, 'changed')
   assert.deepEqual(q.api.closed, [51])
+})
+
+async function inboxFixture(t, consent = true) {
+  const q = queueFixture(t)
+  q.api.viewer = { id: 101, login: 'reviewer' }
+  q.api.pair = true
+  q.api.closed = []
+  if (consent) q.issue.body = q.issue.body.replace('After one read',
+    '允许只读队列发布领取回执，独立验收通过后写回并关闭本单。After one read.')
+  await q.authorize()
+  await secondCard(q)
+  q.api.expectedLabel = q.issue.labels[0].name = 'dsh:read-review'
+  const config = enableReceipt(q)
+  q.config = { ...config, readOnlyInbox: true, issueLabel: q.api.expectedLabel, autoScan: true }
+  const save = livePolicy(q)
+  t.after(() => rmSync(q.config.policyFile, { force: true }))
+  const active = { workers: ['target'], cooldownMinutes: 0 }
+  save(active)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const poll = () => { now += 310000; return q.run('poll') }
+  async function submit(task) {
+    q.put('fixture.md', { verified: true })
+    await q.runTool('workspace_task', { action: 'update', task_id: task.task_id, revision: task.revision,
+      stage: 'ready_for_review', progress: 'read', next: 'check', checkpoint: { scope: task.subject,
+        observation: 'read', continuation: 'criterion_checked', criterion_result: 'met',
+        evidence: [{ path: 'fixture.md', line: 1, excerpt: '{"verified":true}' }] } }, { from: 'target' })
+  }
+  return { ...q, save, active, poll, submit }
+}
+
+test('read-only inbox posts actual ownership before work and discovers a later ticket after review and close', async t => {
+  const q = await inboxFixture(t)
+  assert.equal((await q.run('policy')).scan, 'read_only_inbox')
+  assert.equal((await q.run('preview')).approval.state, 'ready')
+  await assert.rejects(q.run('claim'), /poll/)
+  const claimed = await q.poll()
+  assert.equal(claimed.status, 'claimed')
+  assert.equal(claimed.receipt, q.comments[1].html_url)
+  assert.match(q.comments[1].body, /已领取.*Worker A.*领取时间/su)
+  assert.ok(q.comments[1].body.includes(claimed.task.assignment.claimed_at))
+  assert.doesNotMatch(q.comments[1].body, /target|fixture|private/u)
+  assert.equal(q.api.posts, 1)
+  await q.submit(claimed.task)
+  assert.equal((await q.run('review_next', 'qa')).status, 'review')
+  await q.run('return', 'qa', { revision: 2, note: 'Recheck' })
+  const retry = await q.poll()
+  assert.equal(retry.status, 'resume')
+  assert.equal(retry.task.revision, 3)
+  assert.equal(q.api.posts, 1)
+  await q.submit(retry.task)
+  await q.run('accept', 'qa', { revision: 4, note: 'Confirmed' })
+  q.api.list = [q.issue, q.api.second]
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.poll()).reason, 'accepted')
+  assert.equal((await q.run('review_next', 'qa')).status, 'awaiting_publish')
+  await q.run('publish', 'qa', { revision: 5 })
+  assert.deepEqual(q.api.closed, [51])
+  const second = await q.poll()
+  assert.equal(second.task.github.issue_number, 53)
+  assert.equal(q.api.posts, 3)
+  await q.submit(second.task)
+  await q.run('accept', 'qa', { issue: 53, revision: 2, note: 'Checked' })
+  await q.run('publish', 'qa', { issue: 53, revision: 3 })
+  assert.deepEqual(q.api.closed, [51,53])
+  assert.equal((await q.poll()).reason, 'no_ready_card')
+  assert.equal(q.api.posts, 4)
+  assert.deepEqual(q.api.labels, [])
+})
+
+test('inbox fails closed for mixed profiles, excess slots, edited scope and unapproved work', async t => {
+  const q = await inboxFixture(t)
+  for (const extra of [{ autoScan: false }, { issueLabel: 'dsh:queue' }, { approverIds: [101,102] },
+      { writeBack: false }, { reviewerSession: 'target' }, { policyFile: undefined }, { readOnlyPilot: {} }]) {
+    assert.throws(() => apply(q.ctx, { githubQueue: { ...q.config, ...extra } }))
+  }
+  apply(q.ctx, { githubQueue: q.config })
+  q.save({ ...q.active, maxActive: 2 })
+  await assert.rejects(q.poll(), /并发/)
+  q.save(q.active)
+  q.issue.title += ' changed'
+  assert.equal((await q.poll()).reason, 'no_ready_card')
+  await q.authorize()
+  q.addComment('/dsh pause')
+  assert.equal((await q.poll()).reason, 'no_ready_card')
+  assert.equal(q.api.posts, 0)
+})
+
+test('inbox ignores a ready ticket without explicit permission to report and close', async t => {
+  const q = await inboxFixture(t, false)
+  assert.equal((await q.poll()).reason, 'no_ready_card')
+  assert.equal(q.api.posts, 0)
+})
+
+test('inbox recovers a lost claim response, never resends and stops if its receipt changes', async t => {
+  const q = await inboxFixture(t)
+  q.api.lost = 'after'
+  await assert.rejects(q.poll(), /lost after/)
+  apply(q.ctx, { githubQueue: q.config })
+  assert.equal((await q.poll()).status, 'resume')
+  q.comments[1].body += ' changed'
+  await assert.rejects(q.poll(), /领取回执/)
+  assert.equal(q.api.posts, 1)
+})
+
+test('no claim receipt after uncertain request blocks other tasks even after reload', async t => {
+  const q = await inboxFixture(t)
+  q.api.lost = 'before'
+  await assert.rejects(q.poll(), /lost before/)
+  q.api.list = [q.api.second]
+  apply(q.ctx, { githubQueue: q.config })
+  await assert.rejects(q.poll(), /领取回执/)
+  assert.equal(q.api.posts, 1)
+  assert.deepEqual(q.api.closed, [])
 })
