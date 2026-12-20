@@ -86,6 +86,9 @@ test('default and explicit prompt mode register the evidence tool without any gu
     assert.equal(h.sections.length, 1)
     assert.ok(h.tools.has('workspace_verify_evidence'))
     assert.ok(!h.sections[0].text().includes('只读核验模式'))
+    const text = h.sections[0].text()
+    assert.match(text, /查进度、提交已有改动.*无需另建任务/)
+    assert.match(text, /保留既有验收条件和 required_reads/)
   }
   assert.throws(() => apply(host().ctx, { mode: 'typo' }), /mode/)
 })
