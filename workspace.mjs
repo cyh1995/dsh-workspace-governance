@@ -110,14 +110,14 @@ export async function checkCitations(workspace, evidence) {
   return citations
 }
 
-export function jsonTool({ name, description, properties, required, execute }) {
+export function jsonTool({ name, description, properties, required, execute, present }) {
   return {
     name,
     description,
     parameters: { type: 'object', additionalProperties: false, properties, required },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: (args, value) => [{ type: 'text', text: JSON.stringify(present ? present(args, value) : value) }],
     },
     execute,
   }

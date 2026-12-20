@@ -148,8 +148,18 @@ export async function readReceipt(files, record, signal) {
 export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTrial, routing, validateUpdate) {
   return jsonTool({
     name: 'workspace_task',
+    // Limit only the model-facing view. Keep the persisted record and receipt checks intact.
+    present(args, value) {
+      if (args?.action !== 'read' || args.brief !== true || !value?.task_id || !value.stage) return value
+      const { task_id, revision, stage, stop, progress, next, updated_at, assignment, pending_route,
+        subject, review_required, receipt_check } = value
+      return { brief: true, task_id, revision, subject, stage, stop, progress, next, updated_at,
+        pending_route, route: assignment?.route, claimed_at: assignment?.claimed_at,
+        review_required, receipt_check }
+    },
     description: '按任务 ID 保存或恢复进度。重要任务可启用 review_required。用 required_reads 登记已授权的必读文件，普通 read 的实际结果用于核对。续接时用 bind 绑定当前回合。',
     properties: {
+      brief: { type: 'boolean', description: '仅查进度用 read + brief=true。领取、续做、验收读完整原单。' },
       action: { type: 'string', enum: ['start', 'read', 'update', 'bind', ...(routing ? ['assign', 'claim'] : []), ...(routing?.notify ? ['notify'] : []), ...(routing?.capacity ? ['capacity'] : [])] },
       ...(routing ? { route: { type: 'string', enum: routing.keys, description: 'start 或 assign 时选择已配置的执行角色' } } : {}),
       task_id: { type: 'string' },

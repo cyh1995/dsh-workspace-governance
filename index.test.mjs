@@ -150,3 +150,22 @@ test('an unconfigured installation starts in prompt mode and requires explicit w
   await assert.rejects(h.tools.get('workspace_h3_run_receipt').execute({}, exec), /workspaceRoot/)
   assert.throws(() => applyPlugin(host().ctx, { workspaceRoot: './relative' }), /绝对路径/)
 })
+
+test('brief progress limits only the rendered read and preserves stop and failed receipt checks', () => {
+  const h = host()
+  apply(h.ctx)
+  const { render } = h.tools.get('workspace_task').output
+  const record = { task_id: 'fixture', stage: 'ready_for_review', revision: 9, stop: 'read only',
+    progress: 'sample produced', next: 'review', receipt_check: { evidence: 'changed' },
+    assignment: { route: 'worker', claimed_at: 'today' }, checkpoint: { observation: 'x'.repeat(500) } }
+  const original = structuredClone(record)
+  const view = args => JSON.parse(render(args, record)[0].text)
+  const summary = view({ action: 'read', brief: true })
+  assert.equal(summary.stop, record.stop)
+  assert.equal(summary.receipt_check.evidence, 'changed')
+  assert.equal(summary.claimed_at, 'today')
+  assert.equal(summary.checkpoint, undefined)
+  assert.deepEqual(view({ action: 'read' }), original)
+  assert.deepEqual(view({ action: 'update', brief: true }), original)
+  assert.deepEqual(record, original)
+})

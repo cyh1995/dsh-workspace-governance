@@ -4,6 +4,8 @@
 
 日常问答、查进度和提交已有改动直接返回对应证据。0.5.5 精简了每轮注入的提示，只在复杂排查或正式验收时按需加载排查技能。既有任务记录、审批、角色权限和独立验收机制保持原设置。提示能引导模型减少重复动作，实际耗时取决于会话和工具执行。
 
+0.5.6 起，单纯查看进度可用 `workspace_task` 的 `action=read, brief=true`。只精简返回给模型的文本，保留目标对象、版本、停点、进展、领取时间和核查状态。任务存储、原始结果和证据校验不变。领取、续接和验收仍读完整原单。
+
 ## 适用场景
 
 | 需要解决的问题 | 提供的能力 |
@@ -18,10 +20,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.5
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.6
 ```
 
-`v0.5.5` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.6` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
