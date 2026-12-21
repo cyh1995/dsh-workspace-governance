@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { imagePermit, sessionIdentity } from './image-permit.mjs'
 import { isAbsolute } from 'node:path'
+import { inboxSessions } from './inbox-sessions.mjs'
 import { githubTaskQueue } from './github-task-queue.mjs'
 import { comfyTrialTool } from './comfy-trial.mjs'
 import { teamTool } from './team.mjs'
@@ -119,7 +120,9 @@ export function apply(ctx, {
     throw new Error('GitHub 工作单队列使用 prompt profile。')
   }
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
-  const queue = githubQueue === undefined ? undefined : githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, githubQueue)
+  const inbox = inboxSessions(ctx, workspaceRoot, githubQueue, taskRouting)
+  const queueRules = inbox ? liveRulesVersion(inbox.root) : currentRulesVersion
+  const queue = githubQueue === undefined ? undefined : githubTaskQueue(ctx, inbox?.root ?? workspaceRoot, queueRules, githubQueue)
   const routing = taskRouting === undefined ? undefined : createTaskRouting(ctx, workspaceRoot, taskRouting)
   if (routing && taskRouting.receiptOnlyRoutes?.length) {
     const unavailable = new Set([taskRouting.routes[imagePermitRoute], githubQueue?.supervisorSession,
@@ -133,7 +136,7 @@ export function apply(ctx, {
     ? comfyTrialTool(ctx, workspaceRoot, comfyTrialPython, queue?.validateExecution) : undefined
   if (mode === 'prompt' && (crossSessionApproval || teamApproval || controlledTools.length > 0 || trial || queue)) {
     installActionApproval(ctx, { crossSessionApproval, teamApproval, controlledTools,
-      trialApproval: trial?.approvalDetails, taskRouting: routing, queueDenial: queue?.executionDenial, drillTimer: queue?.drillTimer, consumeTimer: queue?.consumeTimer })
+      trialApproval: trial?.approvalDetails, taskRouting: routing, queueDenial: inbox ? exec => inbox.deny(exec) ?? queue.executionDenial(exec) : queue?.executionDenial, drillTimer: queue?.drillTimer, consumeTimer: queue?.consumeTimer })
   }
   if (mode === 'verify') {
     ctx.tools.guard(exec => READ_ONLY.has(exec.name) ? undefined : {
@@ -171,7 +174,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.6', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.7', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],
@@ -187,11 +190,15 @@ export function apply(ctx, {
   ctx.tools.register(runStatusTool(ctx, workspaceRoot))
   if (mode === 'prompt') {
     if (workspaceRoot) ctx.provide?.('workspaceTaskRecovery', taskRecoveryService(ctx, workspaceRoot, controlledTools))
-    ctx.tools.register(taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing, queue?.validateUpdate))
+    const tasks = taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing, inbox ? undefined : queue?.validateUpdate)
+    ctx.tools.register(inbox ? inbox.split(tasks, inbox.decorate(
+      taskTool(ctx, inbox.root, queueRules, undefined, undefined, queue.validateUpdate))) : tasks)
     ctx.tools.register(teamTool(ctx, workspaceRoot))
-    ctx.tools.register(sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute, diagnostics))
+    const identity = sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute, diagnostics)
+    ctx.tools.register(inbox ? inbox.split(identity,
+      sessionIdentity(ctx, inbox.root, undefined, undefined, diagnostics)) : identity)
     if (permit) ctx.tools.register(permit)
-    if (queue) ctx.tools.register(queue.tool)
+    if (queue) ctx.tools.register(inbox ? inbox.decorate(queue.tool) : queue.tool)
     if (trial) ctx.tools.register(trial.tool)
   }
   ctx.logger.info(`comfy-workspace-governance: active (${mode})`)

@@ -2682,3 +2682,79 @@ test('no claim receipt after uncertain request blocks other tasks even after rel
   assert.equal(q.api.posts, 1)
   assert.deepEqual(q.api.closed, [])
 })
+
+async function visibleInbox(t) {
+  const q = await inboxFixture(t)
+  const main = mkdtempSync(join(tmpdir(), 'daily-host-'))
+  t.after(() => rmSync(main, { recursive: true, force: true }))
+  q.ctx.fs.processPathFromHostPath = root => root === main ? '/daily' : '/workspace'
+  q.agents.get('source').session.cwd = '/daily'
+  q.agents.get('peer').session.cwd = '/daily'
+  const names = new Map([['target','Issue · 接单'], ['qa','Issue · 验收']])
+  const changes = []
+  q.services.sessionTitle = {
+    get: s => ({ title: names.get(s.id) }),
+    rename(s, title) { names.set(s.id, title); changes.push(title) },
+  }
+  const settings = { workspaceRoot: main, githubQueue: { ...q.config, inboxWorkspaceRoot: workspaceRoot },
+    crossSessionApproval: true, taskRouting: { supervisorSession: 'source', routes: { picture: 'peer' } } }
+  apply(q.ctx, settings)
+  return { ...q, names, changes, settings }
+}
+
+test('two daily sessions show verified inbox transitions, preserve previous titles on idle and reuse IDs', async t => {
+  const q = await visibleInbox(t)
+  const {task} = await q.poll()
+  assert.equal(q.names.get('target'), '#51 · 接单 · 已领取')
+  await q.submit(task)
+  assert.equal(q.names.get('target'), '#51 · 接单 · 已提交')
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  assert.equal(q.names.get('qa'), '#51 · 验收 · 复核中')
+  await q.run('return','qa',{revision:2,note:'Missing evidence'})
+  assert.equal(q.names.get('qa'), '#51 · 验收 · 已退回')
+  const retry = await q.poll()
+  assert.equal(q.names.get('target'), '#51 · 接单 · 续办')
+  await q.submit(retry.task)
+  await q.run('review_next','qa')
+  await q.run('accept','qa',{revision:4,note:'Checked'})
+  assert.equal(q.names.get('qa'), '#51 · 验收 · 待发布')
+  await q.run('publish','qa',{revision:5})
+  assert.equal(q.names.get('qa'), '#51 · 验收 · 已关闭')
+  const count = q.changes.length
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal((await q.run('review_next','qa')).status,'idle')
+  assert.equal(q.changes.length, count)
+  q.api.list = [q.issue,q.api.second]
+  await q.poll()
+  assert.equal(q.names.get('target'), '#53 · 接单 · 已领取')
+  assert.equal(q.names.size, 2)
+  assert.equal(q.api.posts, 3)
+  assert.ok((await q.runTool('workspace_session_identity',{}, {from:'source'})).workspace)
+  assert.ok((await q.runTool('workspace_session_identity',{}, {from:'target'})).workspace)
+  await assert.rejects(q.runTool('workspace_task',{action:'read',task_id:task.task_id},{from:'peer'}),/不存在/)
+})
+
+test('title failure and manual name do not alter a successful claim or duplicate its receipt', async t => {
+  const q = await visibleInbox(t)
+  q.services.sessionTitle.rename = () => { throw new Error('host changed') }
+  const claimed = await q.poll()
+  assert.equal(claimed.status,'claimed')
+  q.names.set('target','custom name')
+  q.services.sessionTitle.rename = (_, title) => q.changes.push(title)
+  await q.submit(claimed.task)
+  assert.deepEqual(q.changes, [])
+  assert.equal(q.api.posts, 1)
+})
+
+test('daily inbox rejects role conflicts, overlapping directories and reads outside the dedicated cwd', async t => {
+  const q = await visibleInbox(t)
+  assert.throws(() => apply(q.ctx, {...q.settings, workspaceRoot}), /不能重叠/)
+  assert.throws(() => apply(q.ctx, {...q.settings, taskRouting:{supervisorSession:'source',routes:{picture:'qa'}}}),/不可兼任/)
+  const target = q.agents.get('target')
+  target.session.cwd = workspaceRoot
+  const read = file_path => q.guard(q.call('read',{file_path},{from:'target'}))
+  assert.equal(read('AGENTS.md'), undefined)
+  assert.equal(read(q.config.policyFile)?.info.code, 'INBOX_SCOPE')
+  assert.equal(q.guard(q.call('bash', {}, {from:'target'}))?.info.code, 'PILOT_READ_ONLY')
+  assert.equal(q.guard(q.call('read',{file_path:'AGENTS.md'},{from:'peer'})), undefined)
+})
