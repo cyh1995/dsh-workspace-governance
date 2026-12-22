@@ -2702,6 +2702,31 @@ async function visibleInbox(t) {
   return { ...q, names, changes, settings }
 }
 
+test('daily supervisor previews GitHub from main without gaining access to the isolated task store', async t => {
+  const q = await visibleInbox(t)
+  q.comments.length = 0
+  const preview = await q.run('preview', 'source')
+  assert.equal(preview.connection, 'read_only_inbox')
+  assert.equal(preview.approval.state, 'awaiting_approval')
+  assert.equal(preview.ready_command, '/dsh ready ' + preview.revision)
+  assert.deepEqual(preview, await q.run('preview', 'target'))
+  q.addComment(preview.ready_command)
+  assert.equal((await q.run('preview', 'source')).approval.state, 'ready')
+  for (const action of ['poll', 'resume', 'accept', 'publish', 'list']) {
+    await assert.rejects(q.run(action, 'source'), /已配置工作区/)
+  }
+  await assert.rejects(q.run('preview', 'peer'), /已配置并在线/)
+  q.agents.get('source').session.cwd = '/elsewhere'
+  await assert.rejects(q.run('preview', 'source'), /已配置工作区/)
+  for (const id of ['qa', 'target']) {
+    q.agents.get(id).session.cwd = '/daily'
+    await assert.rejects(q.run('preview', id), /已配置工作区/)
+  }
+  assert.equal(q.api.posts, 0)
+  assert.deepEqual(q.api.closed, [])
+  assert.deepEqual(q.changes, [])
+})
+
 test('two daily sessions show verified inbox transitions, preserve previous titles on idle and reuse IDs', async t => {
   const q = await visibleInbox(t)
   const {task} = await q.poll()

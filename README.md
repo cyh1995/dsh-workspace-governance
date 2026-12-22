@@ -20,10 +20,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.7
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.8
 ```
 
-`v0.5.7` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.5.8` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -301,6 +301,8 @@ readOnlyPilot:
 4. 插件自身不创建定时、不接管生产、不派发其它工作。是否持续运行由宿主计划决定。停止时先清空 workers，核查在途单，保留投递历史，按需在宿主关闭对应计划。
 
 ### 把工单显示在日常会话栏（0.5.7，按需启用）
+
+从 v0.5.8 起，已配置的队列主管可在日常主工作区执行 `workspace_issue_queue` 的 `preview`，读取 GitHub 原卡、审批状态和当前版本的批准命令。预览不会发送批准、读取隔离台账或触发领取。涉及隔离台账的 `list`、领取和验收仍按原工作区与角色校验。
 
 在日常宿主创建两个专用普通会话，标题分别设为 `Issue · 接单`、`Issue · 验收`。将两个 ID 分别用于只读队列的唯一 Worker 和 Reviewer。不得与日常派单角色或主管复用 ID。给 `githubQueue.inboxWorkspaceRoot` 指定独立材料目录的绝对路径，两个会话都以该目录为 cwd。顶层 `workspaceRoot` 仍指向日常工作区。保留原路由和策略文件保护，停用旧实例的自领和计划后再启用新计划。同一仓库只运行一套队列。
 

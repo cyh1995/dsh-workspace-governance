@@ -77,7 +77,7 @@ function safeNote(value) {
   return value.replace(/@/gu, '＠').replace(/[<>`]/gu, ' ').replace(/[\u0000-\u0008\u000b-\u001f]/gu, ' ')
 }
 
-export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config) {
+export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config, supervisorPreviewRoot = workspaceRoot) {
   const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
     approverIds, supervisorSession, reviewerSession = supervisorSession, autoScan = false, routes: configured, writeBack = false, workerOnlyTools = [],
     agentNames = {}, autoClaimWorkers = [], readOnlyPilot, acceptedReceiptPilot } = config ?? {}
@@ -649,6 +649,17 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
         if (!policy.maxActive) return { status: 'idle', reason: 'paused' }
       }
+      // Preview only consults GitHub. Never hand the daily workspace to queue storage operations.
+      if (args.action === 'preview') {
+        await workspaceFiles(ctx, id === supervisorSession ? supervisorPreviewRoot : workspaceRoot, exec)
+        const number = args.issue
+        if (!Number.isSafeInteger(number) || number < 1) throw new Error('请选择确切的 GitHub Issue 编号。')
+        const snapshot = await inspect(number, exec.signal, { previewOnly: true })
+        if (!observers.has(id) && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
+        return { ...snapshot.plan, approval: snapshot.approval,
+          connection: inbox ? 'read_only_inbox' : snapshot.pinned ? (paired ? 'same_account_paired_receipts' : receiptOnly ? 'same_account_accepted_receipt' : 'same_account_read_only_pilot') : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
+          ready_command: `/dsh ready ${snapshot.plan.revision}` }
+      }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const { signal } = exec
       if (args.action === 'review_next') {
@@ -716,11 +727,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config)
           (samePlan(found.record, snapshot.plan) ? snapshot.approval.state : 'changed')
         return { status: 'found', approval, task: found.record }
       }
-      const snapshot = await inspect(number, signal, { previewOnly: args.action === 'preview' })
+      const snapshot = await inspect(number, signal)
       if (!observers.has(id) && !onRoute(id, snapshot.plan.route)) throw new Error('当前执行会话不负责此线路。')
-      if (args.action === 'preview') return { ...snapshot.plan, approval: snapshot.approval,
-        connection: inbox ? 'read_only_inbox' : snapshot.pinned ? (paired ? 'same_account_paired_receipts' : receiptOnly ? 'same_account_accepted_receipt' : 'same_account_read_only_pilot') : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
-        ready_command: `/dsh ready ${snapshot.plan.revision}` }
       if (autoClose && args.action === 'claim') throw new Error('自动关单模式仅允许顺序 poll。')
       if (args.action === 'claim') return claim(files, id, exec, snapshot)
       const found = await existing(files, number, signal)

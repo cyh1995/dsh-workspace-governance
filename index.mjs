@@ -122,7 +122,7 @@ export function apply(ctx, {
   const currentRulesVersion = liveRulesVersion(workspaceRoot)
   const inbox = inboxSessions(ctx, workspaceRoot, githubQueue, taskRouting)
   const queueRules = inbox ? liveRulesVersion(inbox.root) : currentRulesVersion
-  const queue = githubQueue === undefined ? undefined : githubTaskQueue(ctx, inbox?.root ?? workspaceRoot, queueRules, githubQueue)
+  const queue = githubQueue === undefined ? undefined : githubTaskQueue(ctx, inbox?.root ?? workspaceRoot, queueRules, githubQueue, workspaceRoot)
   const routing = taskRouting === undefined ? undefined : createTaskRouting(ctx, workspaceRoot, taskRouting)
   if (routing && taskRouting.receiptOnlyRoutes?.length) {
     const unavailable = new Set([taskRouting.routes[imagePermitRoute], githubQueue?.supervisorSession,
@@ -174,7 +174,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.5.7', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.5.8', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],
