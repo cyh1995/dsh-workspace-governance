@@ -2999,3 +2999,116 @@ test('assistant digest can include routine progress with no checkpoint or eviden
   assert.equal(digest.items[0].scope,'In progress')
   assert.equal(Object.hasOwn(digest.items[0],'evidence'),false)
 })
+
+async function recommendedIssue(t) {
+  const q = await visibleInbox(t)
+  const {task} = await q.poll()
+  await q.submit(task)
+  await q.run('accept','qa',{revision:2,note:'Verified fixture'})
+  await q.run('publish','qa',{revision:3})
+  const session=q.agents.get('source').session
+  const events=[]
+  session.snapshotEvents=()=>events
+  const log=(type,data)=>events.push({type,seq:events.length+1,time:Date.now(),data})
+  const user=(text,kind='user')=>log('user/message',{source:{kind},content:[{type:'text',text}]})
+  const recommend=(text='已核对证据，建议关闭 #51。')=>{
+    log('assistant/message',{message:{content:[{type:'text',text}]}})
+    log('turn/end',{})
+    log('turn/start',{})
+  }
+  delete q.services.approval
+  return {...q,events,log,user,recommend,task,
+    close:()=>q.run('close','source',{revision:3,note:'允许关闭 #51'}),
+    reconcile:()=>q.run('reconcile','source',{revision:3})}
+}
+
+test('a direct reply to the single close recommendation works with approval prompts disabled',async t=>{
+  const q=await recommendedIssue(t)
+  q.recommend()
+  q.user('允许关闭')
+  assert.equal((await q.close()).status,'closed')
+  const record=JSON.parse(q.files.get('/workspace/runtime/dsh-governance/tasks/'+q.task.task_id+'.json').body)
+  assert.equal(record.github_publication.decision.source,'user_message')
+  assert.equal(record.github_publication.decision.explicit,false)
+  assert.equal(q.approvalCalls.length,0)
+  await assert.rejects(q.close())
+  assert.deepEqual(q.api.closed,[51])
+})
+
+test('only visible recommendations count and appended DSH runtime context cannot grant or hide consent',async t=>{
+  const q=await recommendedIssue(t)
+  q.user('允许关闭 #51','runtime-context')
+  await assert.rejects(q.close())
+  q.log('assistant/message',{message:{content:[
+    {type:'reasoning',text:'建议关闭 #51'},{type:'text',text:'已完成。'}]}})
+  q.user('允许关闭')
+  await assert.rejects(q.close())
+  q.log('assistant/message',{message:{content:[
+    {type:'reasoning',text:'另有 #53'},{type:'text',text:'证据已核对，建议关闭 #51。'}]}})
+  q.log('turn/end',{})
+  q.log('turn/start',{})
+  q.user('允许关闭')
+  q.user('updated context','runtime-context')
+  assert.equal((await q.close()).status,'closed')
+  assert.deepEqual(q.api.closed,[51])
+})
+
+test('explicit issue consent does not approve a different issue, a relay, a question or an old turn',async t=>{
+  const q=await recommendedIssue(t)
+  await assert.rejects(q.close(),/无交互审批/)
+  q.recommend('关闭 #51 还是 #53？')
+  q.user('允许关闭')
+  await assert.rejects(q.close())
+  for(const text of ['同意关闭 #52','关闭#51吗？','不要关闭 #51','同意关闭 #51 和 #53','他说允许关闭 #51','好']) {
+    q.user(text)
+    await assert.rejects(q.close())
+  }
+  q.user('允许关闭 #51','agent-message')
+  await assert.rejects(q.close())
+  q.user('同意关闭 #51')
+  q.log('turn/end',{})
+  await assert.rejects(q.close())
+  q.log('turn/start',{})
+  q.user('允许关闭 #51')
+  q.events.at(-1).time-=3600000
+  await assert.rejects(q.close())
+  assert.deepEqual(q.api.closed,[])
+  q.user('同意关闭 #51。')
+  assert.equal((await q.close()).status,'closed')
+  assert.deepEqual(q.api.closed,[51])
+})
+
+test('a cancellation while persisting consent prevents the GitHub mutation',async t=>{
+  const q=await recommendedIssue(t)
+  q.user('关闭 #51')
+  const write=q.ctx.fs.writeText
+  q.ctx.fs.writeText=async (...args)=>{
+    await write(...args)
+    if (JSON.parse(args[1]).github_publication?.closing) q.user('不要关')
+  }
+  await assert.rejects(q.close(),/未发送/)
+  assert.deepEqual(q.api.closed,[])
+  assert.equal((await q.run('decisions','source')).items[0].action,'close')
+})
+
+test('reconcile imports an external completion only with the original accepted version and evidence',async t=>{
+  const q=await recommendedIssue(t)
+  await assert.rejects(q.run('reconcile','qa',{revision:3}),/主管/)
+  await assert.rejects(q.reconcile())
+  q.issue.state='closed'
+  q.issue.state_reason='not_planned'
+  await assert.rejects(q.reconcile())
+  q.issue.state_reason='completed'
+  const proof=q.comments.at(-1)
+  proof.body+=' edited'
+  await assert.rejects(q.reconcile())
+  proof.body=proof.body.slice(0,-7)
+  q.put('fixture.md',{verified:false})
+  await assert.rejects(q.reconcile(),/验收证据/)
+  q.put('fixture.md',{verified:true})
+  assert.equal((await q.reconcile()).status,'reconciled')
+  assert.equal((await q.reconcile()).status,'reconciled')
+  assert.deepEqual((await q.run('decisions','source')).items,[])
+  assert.equal(q.api.posts,2)
+  assert.deepEqual(q.api.closed,[])
+})

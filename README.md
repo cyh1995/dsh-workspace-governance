@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.1
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.2
 ```
 
-`v0.6.1` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.6.2` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -288,7 +288,7 @@ readOnlyPilot:
 仅在独立测试宿主、专用会话和新工作目录使用。沿用上节配置，把 `acceptedReceiptPilot` 替换为 `pairedReceiptPilot`，值为两个完整配置对象组成的数组。两单共用账号、路线和截止时间，每单分别锁定工单号、摘要和批准评论。两份已批准的正文均须明确包含“仅允许独立验收通过且核对证据后由双单试点插件发布固定回执并关闭本单。”只允许一个 Worker 和独立 Reviewer，`autoScan: false`、`writeBack: true`、`maxActive: 1`。短时接续测试可把策略文件的 `cooldownMinutes` 设为 0。正常队列与单卡行为保持不变。
 
 1. 在宿主管理端分别安排有限次数的唤醒。插件不登记定时。Worker 每次只调一次 `poll`，直接 `claim` 会被拒绝。仅凭调用记录无法判断唤醒来源，验收应检查宿主投递历史。
-2. Reviewer 用 `review_next` 取待验版本，独立复核后退回或通过。通过后用返回的版本调用 `publish`，不带备注。这一步只发布固定评论。用户在助理会话批准关闭后，插件再核对证据、关闭工单并回读状态。写权限须覆盖本仓库 Issues。
+2. Reviewer 用 `review_next` 取待验版本，独立复核后退回或通过。通过后用返回的版本调用 `publish`，不带备注。这一步只发布固定评论。用户在助理会话明确批准关闭后，插件再核对证据、关闭工单并回读状态。v0.6.2 支持直接回复“允许关闭 #42”。助理上一条消息只对这一单提出关闭建议、待决项也只有这一单时，回复“允许关闭”即可。已在 GitHub 完成的工单可[同步本地状态](docs/assistant.md#工单验收和关闭)。写权限须覆盖本仓库 Issues。
 3. 下一次轮询重读首单的关闭状态和回执，匹配后才可领第二单。两单结束返回 `pair_complete`。到期、暂停、证据变化、重开或写入不明时保留原任务查证。GitHub 评论与关单是两次请求，可能出现已评论但未关单。若本地有 `closing` 标记，先核对远端，禁止重发。关停试点时清空自领名单并停止该实例的计划。
 
 ### 日常只读队列（0.5.4，默认关闭）

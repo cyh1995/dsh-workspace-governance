@@ -1,3 +1,4 @@
+import { closeConsent } from './issue-consent.mjs'
 import { notifyRole, recordNames, userDecision } from './supervisor-desk.mjs'
 import { managedJobs, JOB_LABEL } from './managed-jobs.mjs'
 import { requireJobProof } from './job-proof.mjs'
@@ -461,16 +462,27 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       ...[...new Set(proof.map(entry => entry.sha256))].sort().map(hash => `证据 SHA256 · ${hash}`)].join('\n')
   }
   // Re-read the remote pin and exact receipt both before closing and before advancing.
-  async function checkClosingReceipt(files, record, signal, state) {
+  async function checkClosingReceipt(files, record, signal, state, external = false) {
     const number = record.github.issue_number
     const current = await inspect(number, signal, { checkClosed: true })
-    requireReady(record, current)
+    if (external) {
+      // Execution policy can rotate after delivery. For a remote completion, check the
+      // original card, actor and evidence independently of today's execution grant.
+      const claims = claimComments(current)
+      if (state !== 'closed' || current.issue.state_reason !== 'completed' ||
+          (inbox && (claims.length !== 1 || claims[0].body !== claimBody(record) ||
+            claims[0].created_at !== claims[0].updated_at)) ||
+          !samePlan(record,current.plan) || !approvers.has(current.actor.id)) {
+        throw new Error('远端没有同一版本的已完成状态，保留待办。')
+      }
+    } else requireReady(record, current)
     const receipt = await acceptedReceipt(files, record, reviewerSession)
     const pub = record.github_publication
     const marker = `<!-- dsh-workspace:${record.task_id}:${record.revision} -->`
     const matches = current.comments.filter(c => c.user?.id === current.actor.id && c.body?.startsWith(marker))
     if (current.issue.state !== state || pub?.revision !== record.revision || pub.pending ||
-        matches.length !== 1 || matches[0].id !== pub.comment_id || matches[0].body !== marker + '\n' + receipt) {
+        matches.length !== 1 || matches[0].created_at !== matches[0].updated_at ||
+        matches[0].id !== pub.comment_id || matches[0].body !== marker + '\n' + receipt) {
       throw new Error('核查状态或回执不一致，保留原任务核对。')
     }
   }
@@ -555,6 +567,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         await checkClosingReceipt(files, posted, exec.signal, 'open')
         assertCloseActive()
         publication.recommended = true
+        publication.recommendedAt = new Date().toISOString()
       }
       await writeWorkspaceTask(ctx, target, { ...latest.record, github_publication: publication },
         { kind: 'replaceIfVersion', version }, exec)
@@ -663,7 +676,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     name: 'workspace_issue_queue',
     description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 将确切版本的回执写回已配置仓库。',
     properties: {
-      action: { type: 'string', enum: [...ACTIONS, ...(reviewedPublication ? ['decisions','close'] : []), ...(jobs ? ['run_job','operate','approve_job'] : [])] },
+      action: { type: 'string', enum: [...ACTIONS, ...(reviewedPublication ? ['decisions','close','reconcile'] : []), ...(jobs ? ['run_job','operate','approve_job'] : [])] },
       ...(jobs ? { edits: { type: 'array', maxItems: 6, items: { type: 'object', properties: {
         path: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       }, required: ['path','before','after'], additionalProperties: false } } } : {}),
@@ -695,7 +708,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
         if (!policy.maxActive) return { status: 'idle', reason: 'paused' }
       }
-      if (reviewedPublication && ['decisions','close','approve_job'].includes(args.action)) {
+      if (reviewedPublication && ['decisions','close','reconcile','approve_job'].includes(args.action)) {
         if (id !== supervisorSession) throw new Error('只有主管能在主对话提请用户决定。')
         const store = await workspaceFiles(ctx, workspaceRoot, exec, supervisorPreviewRoot)
         return decision(store, args, exec)
@@ -895,6 +908,19 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     const {issue:number,revision,action} = args
     if (!Number.isSafeInteger(number) || number < 1) throw new Error('需要确切工单。')
     const {record,target,stat} = await existing(files,number,exec.signal) ?? {}
+    if (action === 'reconcile') {
+      // A read-only GitHub reconciliation must never send another close or invent a user grant.
+      if (!record || record.revision !== revision || !record.github_publication?.recommended ||
+          record.github?.repository !== repository) throw new Error('缺少对应版本的验收回执。')
+      await checkClosingReceipt(files, record, exec.signal, 'closed', true)
+      if (!record.github_publication.closed) {
+        const publication = { ...record.github_publication, closed:true, reconciledAt:new Date().toISOString() }
+        delete publication.closing
+        await writeWorkspaceTask(ctx, target, { ...record, github_publication:publication },
+          {kind:'replaceIfVersion',version:stat.version}, exec)
+      }
+      return {status:'reconciled',issue:number,revision}
+    }
     if (!record || pending(record)?.action !== action || record.revision !== revision) throw new Error('请求已变化或未待批准。')
     const closing = action === 'close'
     const verify = async () => {
@@ -908,7 +934,16 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     const reason = closing ? '仅关闭 ' + repository + ' #' + number + ' · ' + record.subject +
       ' · QA ' + safeNote(record.github_review.note).slice(0,240) + ' · 证据 ' + record.github.url +
       '#issuecomment-' + record.github_publication.comment_id + ' · 版本 ' + revision : operation
-    if (!await userDecision(ctx, exec, reason)) return {status:'not_approved',issue:number}
+    const direct = async () => {
+      if (!closing) return
+      const input = closeConsent(exec.agent.session, record)
+      if (!input || input.explicit) return input
+      const {items} = await decision(files,{action:'decisions'},exec)
+      if (items.length === 1 && items[0].issue === number &&
+          items[0].revision === revision && items[0].action === 'close') return input
+    }
+    const consent = await direct()
+    if (!consent && !await userDecision(ctx, exec, reason)) return {status:'not_approved',issue:number}
     if (await verify() !== operation) throw new Error('审批内容已变。')
     const at = new Date().toISOString()
     const save = (r,version) => writeWorkspaceTask(ctx,target,r,{kind:'replaceIfVersion',version},exec)
@@ -918,11 +953,21 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       return {status:'authorized_once',issue:number}
     }
     const pub = record.github_publication
+    if (consent && !isDeepStrictEqual(consent,await direct())) throw new Error('用户输入或待办已变化，保留原单。')
+    pub.decision = consent ?? {source:'host_once'}
     pub.closing = true
     pub.approvedAt = at
     await save(record,stat.version)
     const reserved = await existing(files,number,exec.signal)
     if (!reserved.record.github_publication.closing || reserved.record.revision !== revision) throw new Error('关单记录异常。')
+    if (consent && (caller(exec) !== supervisorSession ||
+        !isDeepStrictEqual(consent,closeConsent(exec.agent.session,record)))) {
+      delete pub.closing
+      delete pub.decision
+      delete pub.approvedAt
+      await save(record,reserved.stat.version)
+      throw new Error('用户输入已变化，未发送关单请求。')
+    }
     const closed = await client.close(number,exec.signal)
     if (closed.number !== number || closed.state !== 'closed') throw new Error('关单响应异常，查原卡。')
     await checkClosingReceipt(files,record,exec.signal,'closed')
