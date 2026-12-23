@@ -64,12 +64,13 @@ export function inboxSessions(ctx, daily, config, routing) {
       ctx.logger.warn?.('Issue 会话标题未更新，原任务结果仍有效。')
     }
   }
-  function decorate(tool) {
+  function decorate(tool, runtime) {
     return { ...tool, async execute(args, exec) {
       const value = await tool.execute(args, exec)
       if (!dedicated(exec.agent)) return value
       if (tool.name === 'workspace_task') {
         if (args.action === 'update' && value.github?.read_only_inbox) {
+          if (value.stage === 'ready_for_review') await runtime?.submitted(value, exec)
           display(exec, value.github.issue_number, { ready_for_review: '已提交', waiting: '等待', blocked: '受阻' }[value.stage])
         }
       } else if (value.status === 'assessed' && args.action === 'publish') {

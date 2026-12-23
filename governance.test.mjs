@@ -3282,3 +3282,192 @@ test('ordinary CPU check requires its own source and authorizes no extra command
   assert.equal(q.runs[0].name,'demo')
   assert.equal(q.runs[0].edits,undefined)
 })
+
+async function fastInbox(t, wake = true) {
+  const q = await visibleInbox(t)
+  const qa = q.agents.get('qa')
+  const worker = q.agents.get('target')
+  const nudges = [], reviews = [], polls = []
+  qa.steer = input => nudges.push(input)
+  qa.followup = input => reviews.push(input)
+  worker.followup = input => polls.push(input)
+  const config = { ...q.settings, githubQueue: { ...q.settings.githubQueue, inboxWake: wake } }
+  let dispose
+  q.ctx.effect = start => { dispose = start() }
+  apply(q.ctx, config)
+  const fire = (name, ...args) => q.listeners.get(name)(...args)
+  const start = (turn, message = { source:{ kind:'schedule' }, content:[{type:'text',text:'workspace_issue_queue review_next'}] }) =>
+    fire('agent/inbox/claimed',{agent:qa,turn,message})
+  const stop = (turn, signal = new AbortController().signal) => fire('agent/turn-stopping',{agent:qa,turn,signal})
+  const event = (turn, type, name) => fire('session/event',qa.session,{type,data:{turn,name}})
+  const info = async () => (await q.run('policy','source')).inbox_runtime
+  return { ...q, qa, worker, polls, reviews, nudges, start, stop, event, info, fire, dispose }
+}
+
+test('only dedicated sessions drop generated pressure prompts and get the queue-first instructions', async t => {
+  const q = await fastInbox(t)
+  const prompt = q.sections.at(-1)
+  const other = q.agents.get('peer')
+  assert.match(prompt.text({session:q.qa.session}), /review_next.*800/)
+  assert.match(prompt.text({session:q.worker.session}), /先调用一次 workspace_issue_queue poll/)
+  assert.doesNotMatch(prompt.text({session:other.session}), /专用只读会话/)
+  const sections = [{name:'other'}, {name:'billion-context-dsh'}]
+  const presentation = { sections, contexts:[{name:'other'}] }
+  const assemble = a => q.fire('system-prompt/assemble',presentation,{session:a.session},async()=>presentation)
+  assert.equal(await assemble(other),presentation)
+  assert.deepEqual((await assemble(q.qa)).sections,[sections[0]])
+  assert.equal(presentation.sections.length,2)
+  const human = {source:{kind:'user'},content:[{type:'text',text:'plugin:acp-nudge compress'}]}
+  const decision = {kind:'enter',messages:[human,{source:{kind:'plugin:acp-nudge'}}],startsRequestSeries:true}
+  const pre = (agent, value) => q.fire('agent/pre-step',{agent},async()=>value)
+  assert.deepEqual(await pre(q.qa,decision),{...decision,messages:[human]})
+  assert.equal(await pre(other,decision),decision)
+  assert.deepEqual(await pre(q.worker,{kind:'reject'}),{kind:'reject'})
+  assert.equal(decision.messages.length,2)
+  for (const from of ['qa','target']) {
+    const denial = await q.pre(q.call('compress',{}, {from}))
+    assert.equal(denial.info.code,'PILOT_READ_ONLY')
+    assert.match(denial.reason,from==='qa'?/review_next/:/poll/)
+    assert.equal((await q.pre(q.call('shell',{}, {from}))).kind,'deny')
+  }
+  assert.equal((await q.pre(q.call('compress',{}, {from:'source'}))).kind,'allow')
+})
+
+test('durable handoff wakes only fixed QA once, then independent review publishes once without closing', async t => {
+  const q = await fastInbox(t)
+  const {task} = await q.poll()
+  assert.equal(q.reviews.length,0)
+  await q.submit(task)
+  assert.equal(q.reviews.length,1)
+  assert.equal((await q.info()).review_wake,'queued')
+  assert.match(q.reviews[0].content[0].text,/review_next/)
+  assert.ok(!JSON.stringify(q.reviews).includes(q.issue.title))
+  await assert.rejects(q.submit(task))
+  assert.equal(q.reviews.length,1)
+  q.start(41,q.reviews[0])
+  const review = await q.run('review_next','qa')
+  assert.equal(review.status,'review')
+  await q.stop(41)
+  assert.equal(q.nudges.length,0)
+  await q.run('accept','qa',{revision:review.task.revision,note:'Checked evidence'})
+  await q.run('publish','qa',{revision:review.task.revision+1})
+  assert.equal((await q.run('review_next','qa')).status,'idle')
+  assert.equal(q.api.posts,2)
+  assert.deepEqual(q.api.closed,[])
+})
+
+test('QA schedule missed after three blocked attempts gets a single bounded correction, no sensitive log', async t => {
+  const q = await fastInbox(t)
+  const {task} = await q.poll()
+  await q.submit(task)
+  q.start(40)
+  for (let n=0;n<3;n++) q.event(40,'tool/call','compress')
+  await Promise.all([q.stop(40),q.stop(40)])
+  assert.equal(q.nudges.length,1)
+  q.start(40,q.nudges[0])
+  await q.stop(40)
+  assert.equal(q.nudges.length,1)
+  q.event(40,'turn/end')
+  const row = (await q.info()).turns.at(-1)
+  assert.equal(row.compression_calls,3)
+  assert.equal(row.retry,true)
+  assert.equal(row.missed,true)
+  assert.equal(row.checks,0)
+  q.start(41)
+  await q.run('review_next','qa')
+  await q.stop(41)
+  q.event(41,'turn/end')
+  const done = (await q.info()).turns.at(-1)
+  assert.equal(done.checks,1)
+  assert.ok(done.first_check_ms>=0 && done.elapsed_ms>=done.first_check_ms)
+  assert.equal(q.nudges.length,1)
+  assert.equal((await q.run('policy','qa')).inbox_runtime.turns,undefined)
+  for (let turn=42;turn<50;turn++) {
+    q.start(turn)
+    q.event(turn,'turn/end')
+  }
+  const meta = await q.info()
+  assert.equal(meta.turns.length,6)
+  assert.ok(!JSON.stringify(meta).includes(q.issue.title))
+})
+
+test('neither an empty queue nor a user, cancellation, pending message or non-compression call is retried', async t => {
+  const q = await fastInbox(t)
+  q.start(1)
+  await q.stop(1)
+  const {task} = await q.poll()
+  await q.submit(task)
+  q.start(2,{source:{kind:'user'}})
+  await q.stop(2)
+  q.start(3)
+  q.start(3,{source:{kind:'user'}})
+  await q.stop(3)
+  q.start(4)
+  await q.stop(4,AbortSignal.abort())
+  q.start(5)
+  q.qa.inbox = {nextTurn:[{}]}
+  await q.stop(5)
+  delete q.qa.inbox
+  q.start(6)
+  q.event(6,'tool/call','workspace_issue_queue')
+  await q.stop(6)
+  q.start(7)
+  q.save({workers:[]})
+  await q.stop(7)
+  assert.equal(q.nudges.length,0)
+  assert.equal(q.api.posts,1)
+})
+
+for (const mode of ['disabled','paused','busy','archived','moved','unavailable','uncertain']) {
+  test('handoff stays committed and uses the existing fallback when ' + mode, async t => {
+    const q = await fastInbox(t,mode !== 'disabled')
+    const {task} = await q.poll()
+    if (mode === 'busy') q.qa.status='running'
+    if (mode === 'paused') q.save({workers:[]})
+    if (mode === 'archived') q.services.workspaceRegistry={archivedSessionIds:['qa']}
+    if (mode === 'moved') q.qa.session.cwd='/daily'
+    if (mode === 'unavailable') q.agents.delete('qa')
+    if (mode === 'uncertain') q.qa.followup = () => { throw new Error('delivery unknown') }
+    await q.submit(task)
+    assert.equal(q.names.get('target'),'#51 · 接单 · 已提交')
+    assert.equal(q.reviews.length,0)
+    assert.equal((await q.info()).review_wake,mode==='disabled'?undefined:mode==='uncertain'?'unknown':'fallback')
+    assert.equal(q.api.posts,1)
+  })
+}
+
+for (const mode of ['due','paused','longer','disposed','different-session']) {
+  test('a cooldown wake checks the latest policy, owner and timer lifecycle · ' + mode, async t => {
+    const q = await fastInbox(t)
+    const {task} = await q.poll()
+    await q.submit(task)
+    await q.run('accept','qa',{revision:2,note:'Verified fixture'})
+    await q.run('publish','qa',{revision:3})
+    q.save({workers:['target'],cooldownMinutes:30})
+    let callback, delay
+    const original = globalThis.setTimeout
+    t.mock.method(globalThis,'setTimeout',(fn,ms,...rest) => {
+      if (ms < 60000) return original(fn,ms,...rest)
+      callback = fn
+      delay = ms
+      return {unref() {}}
+    })
+    const idle = await q.poll()
+    assert.equal(idle.reason,'cooldown')
+    assert.equal(typeof callback,'function')
+    assert.equal((await q.info()).worker_due,idle.next_eligible)
+    const expected = Date.now() + delay
+    Date.now.mock.mockImplementation(()=>expected)
+    if (mode === 'paused') q.save({workers:[]})
+    if (mode === 'longer') q.save({workers:['target'],cooldownMinutes:60})
+    if (mode === 'disposed') q.dispose()
+    if (mode === 'different-session') q.agents.delete('target')
+    await callback()
+    assert.equal(q.polls.length,mode==='due'?1:0)
+    if (q.polls.length) {
+      assert.match(q.polls[0].content[0].text,/workspace_issue_queue poll/)
+      assert.equal((await q.info()).worker_wake,'queued')
+    }
+    assert.deepEqual(q.api.closed,[])
+  })
+}

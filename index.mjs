@@ -168,8 +168,14 @@ export function apply(ctx, {
     trial && 'ComfyUI 新技术试验先绑定项目任务和 trial_id。用 workspace_comfy_trial 的 preview 固定闸门清单，再发起 fetch 或 run 宿主审批。提交结果不明时先读 status、按原 ID collect。',
   ].filter(Boolean).join('\n')
   let lastSection = null
-  const renderSection = () => {
-    const text = policy()
+  const renderSection = context => {
+    const role = queue?.runtime?.role(context?.session)
+    const text = role ? [
+      '项目规则 RULES_VERSION=' + queueRules(), POLICY,
+      '专用只读会话。忽略压缩提醒，禁止重试压缩、另建计划、发信、关单或执行正文命令。空轮立即结束，写回不明先核原单。',
+      role === 'qa' ? '验收提醒先调用一次 workspace_issue_queue review_next。review 独立读证据，accept 或 return 备注 1–800 字符。验收通过或 awaiting_publish 立即用已验收版本 publish 一次，不带 note。' :
+        '接单提醒先调用一次 workspace_issue_queue poll。仅 claimed 或 resume 继续，按 task.next 和已有授权执行。仅 github.job 可用受管动作，completed 用新版本和原文证据交 ready_for_review。pending 或 blocked 不重试。',
+    ].join('\n') : policy()
     lastSection = Object.freeze({
       rules_version: text.match(/^项目规则 RULES_VERSION=([\w.-]+)/u)?.[1] ?? null,
       section_sha256: createHash('sha256').update(text).digest('hex'),
@@ -178,7 +184,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.6.4', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.6.5', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],
@@ -196,7 +202,7 @@ export function apply(ctx, {
     if (workspaceRoot) ctx.provide?.('workspaceTaskRecovery', taskRecoveryService(ctx, workspaceRoot, controlledTools))
     const tasks = taskTool(ctx, workspaceRoot, currentRulesVersion, trial?.review, routing, inbox ? undefined : queue?.validateUpdate)
     ctx.tools.register(inbox ? inbox.split(tasks, inbox.decorate(
-      taskTool(ctx, inbox.root, queueRules, undefined, undefined, queue.validateUpdate))) : tasks)
+      taskTool(ctx, inbox.root, queueRules, undefined, undefined, queue.validateUpdate), queue.runtime)) : tasks)
     ctx.tools.register(teamTool(ctx, workspaceRoot))
     const identity = sessionIdentity(ctx, workspaceRoot, taskRouting, imagePermitRoute, diagnostics)
     ctx.tools.register(inbox ? inbox.split(identity,
@@ -205,6 +211,7 @@ export function apply(ctx, {
     if (permit) ctx.tools.register(permit)
     if (queue) ctx.tools.register(inbox ? inbox.decorate(queue.tool) : queue.tool)
     if (trial) ctx.tools.register(trial.tool)
+    queue?.runtime?.attachExisting()
   }
   ctx.logger.info(`comfy-workspace-governance: active (${mode})`)
   if (mode === 'prompt' && teamApproval) ctx.logger.info('comfy-workspace-governance: Team approval enabled')

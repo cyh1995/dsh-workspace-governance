@@ -1,3 +1,4 @@
+import { compressionTool, inboxRuntime } from './inbox-runtime.mjs'
 import { currentUserInput } from './issue-consent.mjs'
 import { notifyRole, recordNames, userDecision } from './supervisor-desk.mjs'
 import { managedJobs, JOB_LABEL } from './managed-jobs.mjs'
@@ -114,6 +115,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       readOnlyPilot !== undefined || !autoScan || !config.policyFile || approvers.size !== 1 ||
       issueLabel !== 'dsh:read-review' || config.localDrill))) {
     throw new Error('只读收件箱须独立配置 dsh:read-review、唯一批准账号、策略文件与自动扫描。')
+  }
+  if (config.inboxWake !== undefined && (typeof config.inboxWake !== 'boolean' ||
+      (config.inboxWake && (!inbox || !config.inboxWorkspaceRoot)))) {
+    throw new Error('inboxWake 仅适用于固定会话的独立只读队列，须使用布尔值。')
   }
   const jobs = managedJobs(ctx, supervisorPreviewRoot, workspaceRoot, config)
   const reviewedPublication = paired || inbox
@@ -676,7 +681,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (inbox && active.length !== records.length) return { status: 'blocked', reason: 'missing_reserved_record' }
     if (records.length >= policy.maxActive) return { status: 'idle', reason: 'workspace_busy' }
     if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return { status: 'idle', reason: 'cooldown',
-      ...(jobs ? {next_eligible:new Date(lastAccepted + policy.cooldownMinutes*60_000).toISOString()} : {}) }
+      ...(jobs || runtime ? {next_eligible:new Date(lastAccepted + policy.cooldownMinutes*60_000).toISOString()} : {}) }
     const candidates = []
     const cards = await client.issues(issueLabel, signal)
     if (jobs) cards.push(...await client.issues(JOB_LABEL, signal))
@@ -743,6 +748,16 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       target: 'this_session', rrule: 'DTSTART:' + stamp + '\nRRULE:FREQ=MINUTELY;INTERVAL=' + minutes + ';COUNT=3',
     } }
   }
+  const worker = [...workers][0]
+  const runtime = inbox && config.inboxWorkspaceRoot ? inboxRuntime(ctx, {
+    worker, reviewer: reviewerSession, wake: config.inboxWake === true,
+    policy: readPolicy, lastPoll: () => recentPolls.get(worker),
+    async state(agent, signal) {
+      const exec = { agent, signal }
+      const files = await workspaceFiles(ctx, workspaceRoot, exec)
+      return readSlots(files, exec)
+    },
+  }) : undefined
   const tool = jsonTool({
     name: 'workspace_issue_queue',
     description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 写回验收回执。助理按上下文判断用户是否同意关闭具体工单，确认同意才用 close 并传 user_approved=true。禁止让用户复述编号或口令。',
@@ -755,11 +770,13 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         description:'仅 close 使用。你根据用户原话和对话上下文判定用户是否同意关闭该单。批准为 true，未批准为 false。用户无须输入编号、固定措辞或这个字段。' } } : {}),
       issue: { type: 'integer', minimum: 1 },
       revision: { type: 'integer', minimum: 1, description: 'publish、accept、return 使用最近一次原任务回执版本' },
-      note: { type: 'string', description: '验收备注，或明确可以公开到本仓库的简短进展。' },
+      note: { type: 'string', minLength: 1, maxLength: 800, description: 'accept 或 return 必填 1–800 字符，建议一两句。只读队列 publish 不传 note。' },
     },
     required: ['action'],
     async execute(args, exec) {
       const id = caller(exec)
+      if ((id === reviewerSession && args.action === 'review_next') ||
+          (id === worker && args.action === 'poll')) runtime?.checking(exec)
       const policy = ['schedule_plan', 'policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
       const eligible = policy?.workers.includes(id)
       if (args.action === 'drill_status') {
@@ -775,7 +792,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         return plan
       }
       if (args.action === 'policy') {
-        return { ...policy, ...(jobs ? { managed: jobs.status(), ...activity } : {}), simulation: localDrill, write_back: inbox ? 'visible_receipt_recommend' : paired ? 'paired_receipt_recommend' : receiptOnly ? 'accepted_receipt_only' : writeBack ? 'status' : 'off', scan: inbox ? 'read_only_inbox' : pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+        return { ...policy, ...(runtime ? { inbox_runtime: runtime.summary(id === supervisorSession) } : {}), ...(jobs ? { managed: jobs.status(), ...activity } : {}), simulation: localDrill, write_back: inbox ? 'visible_receipt_recommend' : paired ? 'paired_receipt_recommend' : receiptOnly ? 'accepted_receipt_only' : writeBack ? 'status' : 'off', scan: inbox ? 'read_only_inbox' : pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }
@@ -850,7 +867,11 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         if (last !== undefined && Date.now() - last < policy.pollMinutes * 60_000) return { status: 'idle', reason: 'poll_throttled' }
         recentPolls.set(id, Date.now())
         if (inbox) assertCloseActive()
-        if (!pilot) return observe('last_poll', () => scan(files,id,exec,policy))
+        if (!pilot) {
+          const result = await observe('last_poll', () => scan(files,id,exec,policy))
+          runtime?.cooldown(result)
+          return result
+        }
         let number = pilot.issue
         if (paired) {
           assertCloseActive()
@@ -954,6 +975,11 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         (exec.name === 'workspace_task' && ['read', 'update'].includes(exec.arguments?.action) &&
           (inbox ? Boolean(inboxTask) && exec.arguments.task_id === inboxTask
             : pins.some(p => exec.arguments.task_id === taskId(repository, p.issue))))
+      if (!allowed && runtime && compressionTool(exec.name)) {
+        const action = exec.agent.session.id === reviewerSession ? 'review_next' : 'poll'
+        return { reason: '本专用会话禁用压缩工具。不要重试。本轮未查单才调用一次 workspace_issue_queue ' +
+          action + '。已查单则接续原结果，已完成则结束。', info: { name: 'WorkspacePilot', code: 'PILOT_READ_ONLY' } }
+      }
       if (!allowed) return { reason: '只读试点会话仅可读取、领取及记录原单。请使用独立测试会话。',
         info: { name: 'WorkspacePilot', code: 'PILOT_READ_ONLY' } }
     }
@@ -1072,8 +1098,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (caller(exec) !== supervisorSession) throw new Error('仅助理可汇总。')
     const files = await workspaceFiles(ctx,workspaceRoot,exec,supervisorPreviewRoot)
     const summary = await decision(files,{action:'decisions',since},exec)
-    if (Object.keys(activity).length) summary.queue = {...activity}
+    if (runtime || Object.keys(activity).length) summary.queue = { ...activity, ...(runtime ? { inbox_runtime: runtime.summary() } : {}) }
     return summary
   }
-  return { tool, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
+  return { tool, runtime, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
 }
