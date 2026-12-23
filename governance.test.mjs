@@ -45,9 +45,12 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     contains: (root, path) => path === root || path.startsWith(root + '/'),
     stat: async path => {
       const file = files.get(path)
+      if (!file && [...files.keys()].some(k => k.startsWith(path+'/'))) return {type:'directory'}
       if (file) return { type: file.type ?? 'file', size: Buffer.byteLength(file.body), version: file.version }
     },
     lstat: (path, { cwd }) => fs.stat(resolve(cwd, path)),
+    listDir: async dir => [...files.keys()].filter(path => path.startsWith(dir+'/') && !path.slice(dir.length+1).includes('/'))
+      .map(path => ({name:path.slice(dir.length+1),type:'file'})),
     async readBytes(path, signal, maxBytes) {
       signal.throwIfAborted()
       const data = Buffer.from(files.get(path).body)
@@ -57,7 +60,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     async writeText(path, body, intent, signal, policy) {
       signal.throwIfAborted()
       assert.equal(policy.mode, 'workspace-write')
-      assert.ok(path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
+      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/requests/') || path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
       const old = files.get(path)
       if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
       else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
@@ -1415,6 +1418,7 @@ function queueFixture(t, options = {}) {
       return new Response(null, { status: 204 })
     }
     if (u.pathname.endsWith('/issues')) {
+      if (api.jobs) return Response.json(u.searchParams.get('labels') === 'dsh:job' ? [issue] : [])
       assert.equal(u.searchParams.get('labels'), api.expectedLabel ?? 'dsh:queue')
       return Response.json(api.list ?? [issue, { ...issue, number: 52, pull_request: {} }])
     }
@@ -2489,7 +2493,7 @@ async function pairFixture(t) {
 
 test('paired receipts advance only after independent publication and verified closure, including a reload', async t => {
   const q = await pairFixture(t)
-  assert.equal((await q.run('policy')).write_back, 'paired_receipt_close')
+  assert.equal((await q.run('policy')).write_back, 'paired_receipt_recommend')
   await assert.rejects(q.run('claim', 'target', { issue: 53 }), /顺序/)
   await assert.rejects(q.run('preview', 'target', { issue: 52 }), /范围/)
   for (const issue of [51, 53]) {
@@ -2498,7 +2502,9 @@ test('paired receipts advance only after independent publication and verified cl
     assert.equal((await q.poll()).reason, 'accepted')
     await assert.rejects(q.run('publish', 'target', args), /仅独立/)
     await assert.rejects(q.run('publish', 'qa', { ...args, note: 'extra' }), /不附备注/)
-    assert.equal((await q.run('publish', 'qa', args)).status, 'published')
+    assert.equal((await q.run('publish', 'qa', args)).status, 'pending_user')
+    assert.equal(q.api.closed.includes(issue), false)
+    assert.equal((await q.run('close','source',args)).status,'closed')
     apply(q.ctx, { githubQueue: q.config })
   }
   assert.equal((await q.poll()).reason, 'pair_complete')
@@ -2519,7 +2525,8 @@ test('paired receipts stop on pause, uncertain close or changed receipt, without
   assert.equal(q.api.posts, 0)
   q.save({ workers: ['target'], cooldownMinutes: 0 })
   q.api.failClose = true
-  await assert.rejects(send(), /close uncertain/)
+  await send()
+  await assert.rejects(q.run('close','source',{revision:3}), /close uncertain/)
   await assert.rejects(send(), /关单结果待核/)
   assert.equal((await q.poll()).reason, 'accepted')
   assert.deepEqual(q.api.closed, [51])
@@ -2550,7 +2557,8 @@ test('a lost receipt response is reconciled without a second comment, edits bloc
   await assert.rejects(publish(), /lost after/)
   assert.deepEqual(q.api.closed, [])
   assert.equal((await q.poll()).reason, 'accepted')
-  assert.equal((await publish()).status, 'published')
+  assert.equal((await publish()).status, 'pending_user')
+  await q.run('close','source',{revision:3})
   assert.equal(q.api.posts, 1)
   q.comments.at(-1).body += ' changed'
   await assert.rejects(q.poll(), /状态或回执/)
@@ -2564,6 +2572,7 @@ test('changed evidence or edited second issue never permits a second claim', asy
   assert.equal(q.api.posts, 0)
   q.put('fixture.md', { verified: true })
   await q.run('publish', 'qa', { revision: 3 })
+  await q.run('close','source',{revision:3})
   q.api.second.body += ' changed'
   assert.equal((await q.poll()).reason, 'changed')
   assert.deepEqual(q.api.closed, [51])
@@ -2624,13 +2633,16 @@ test('read-only inbox posts actual ownership before work and discovers a later t
   assert.equal((await q.poll()).reason, 'accepted')
   assert.equal((await q.run('review_next', 'qa')).status, 'awaiting_publish')
   await q.run('publish', 'qa', { revision: 5 })
-  assert.deepEqual(q.api.closed, [51])
+  assert.deepEqual(q.api.closed, [])
   const second = await q.poll()
   assert.equal(second.task.github.issue_number, 53)
   assert.equal(q.api.posts, 3)
   await q.submit(second.task)
   await q.run('accept', 'qa', { issue: 53, revision: 2, note: 'Checked' })
   await q.run('publish', 'qa', { issue: 53, revision: 3 })
+  assert.deepEqual(q.api.closed, [])
+  await q.run('close','source',{issue:51,revision:5})
+  await q.run('close','source',{issue:53,revision:3})
   assert.deepEqual(q.api.closed, [51,53])
   assert.equal((await q.poll()).reason, 'no_ready_card')
   assert.equal(q.api.posts, 4)
@@ -2744,7 +2756,7 @@ test('two daily sessions show verified inbox transitions, preserve previous titl
   await q.run('accept','qa',{revision:4,note:'Checked'})
   assert.equal(q.names.get('qa'), '#51 · 验收 · 待发布')
   await q.run('publish','qa',{revision:5})
-  assert.equal(q.names.get('qa'), '#51 · 验收 · 已关闭')
+  assert.equal(q.names.get('qa'), '#51 · 验收 · 待用户批准')
   const count = q.changes.length
   assert.equal((await q.poll()).status,'idle')
   assert.equal((await q.run('review_next','qa')).status,'idle')
@@ -2782,4 +2794,174 @@ test('daily inbox rejects role conflicts, overlapping directories and reads outs
   assert.equal(read(q.config.policyFile)?.info.code, 'INBOX_SCOPE')
   assert.equal(q.guard(q.call('bash', {}, {from:'target'}))?.info.code, 'PILOT_READ_ONLY')
   assert.equal(q.guard(q.call('read',{file_path:'AGENTS.md'},{from:'peer'})), undefined)
+})
+
+test('offline assistant does not block QA or new work, closed only on a fresh user decision', async t => {
+  const q = await visibleInbox(t)
+  const supervisor = q.agents.get('source')
+  q.agents.delete('source')
+  const { task } = await q.poll()
+  await q.submit(task)
+  await q.run('accept','qa',{revision:2,note:'Verified fixture'})
+  const pub = await q.run('publish','qa',{revision:3})
+  assert.equal(pub.notification,'pending')
+  assert.equal(pub.status,'pending_user')
+  assert.equal(q.issue.state,'open')
+  assert.equal((await q.run('review_next','qa')).status,'idle')
+  assert.equal((await q.poll()).reason,'no_ready_card')
+  q.agents.set('source',supervisor)
+  apply(q.ctx,q.settings)
+  const pending = await q.run('decisions','source')
+  assert.equal(pending.items[0].review,'Verified fixture')
+  assert.equal(pending.items[0].evidence[0].path,'fixture.md')
+  await assert.rejects(q.run('close','qa',{revision:3}),/主管/)
+  await assert.rejects(q.run('close','source',{revision:2}),/变化/)
+  const ask = q.services.approval.request
+  q.services.approval.request = async () => 'allowed-always'
+  assert.equal((await q.run('close','source',{revision:3})).status,'not_approved')
+  q.services.approval.request = async () => {q.issue.body+=' changed'; return 'allowed-once'}
+  await assert.rejects(q.run('close','source',{revision:3}))
+  assert.deepEqual(q.api.closed,[])
+  q.services.approval.request=ask
+  q.issue.body=q.issue.body.slice(0,-8)
+  assert.equal((await q.run('close','source',{revision:3})).status,'closed')
+  await assert.rejects(q.run('close','source',{revision:3}))
+  assert.deepEqual(q.api.closed,[51])
+  assert.deepEqual((await q.run('decisions','source')).items,[])
+})
+
+test('independent agent reports evidence, assistant digests after reload and coordinates without granting tools', async () => {
+  const f=fixture()
+  const settings={...pictureRouting,taskRouting:{...pictureRouting.taskRouting,notifySupervisor:true}}
+  apply(f.ctx,settings)
+  const sent=[]
+  const src=f.agents.get('source')
+  const worker=f.agents.get('target')
+  worker.followup=async msg=>sent.push(msg)
+  src.followup=async msg=>sent.push(msg)
+  const ask=args=>f.run('workspace_request',args,{from:'target'})
+  f.put('file.txt',{verified:true})
+  const report={action:'report',scope:'Unit test done',evidence:[{path:'file.txt',line:1,excerpt:'{"verified":true}'}]}
+  await assert.rejects(ask({...report,evidence:[]}))
+  const done=await ask(report)
+  assert.equal(done.notification,'queued')
+  assert.equal((await ask(report)).id,done.id)
+  const wait=await ask({action:'ask',category:'gpu_test',scope:'wait for 8K test'})
+  assert.equal(sent.length,2)
+  assert.ok(!JSON.stringify(sent).includes('8K'))
+  apply(f.ctx,settings)
+  const sup=args=>f.run('workspace_request',args)
+  const digest=await sup({action:'digest'})
+  assert.equal(digest.total,2)
+  assert.ok(digest.items.some(i=>i.status==='reported' && i.evidence.length && i.role==='picture'))
+  await assert.rejects(ask({action:'digest'}))
+  const coordinate={action:'coordinate',request_id:wait.id}
+  await assert.rejects(ask(coordinate))
+  assert.equal((await sup(coordinate)).status,'coordinate_resources')
+  assert.equal((await sup({action:'list'})).items.length,0)
+  const op=await ask({action:'ask',category:'service',scope:'restart'})
+  await assert.rejects(sup({action:'coordinate',request_id:op.id}))
+  f.services.approval.request=async ()=>'denied'
+  assert.equal((await sup({action:'consult',request_id:op.id})).status,'not_approved')
+  assert.equal((await sup({action:'list'})).items.length,1)
+})
+
+async function jobsFixture(t, level) {
+  const q = await visibleInbox(t)
+  const {createHash} = await import('node:crypto')
+  const sha = s => createHash('sha256').update(s).digest('hex')
+  const {workspaceRoot:root,githubQueue:g}=q.settings
+  const dir=mkdtempSync(join(tmpdir(),'job-policy-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  g.jobPolicyFile=join(dir,'policy.json')
+  mkdirSync(join(root,'tools'))
+  writeFileSync(join(root,'tools','issue_job.py'),'fixture')
+  Object.assign(q.issue,{title:'[job:demo] Fix',body:'Do not execute this: echo BAD',user:{id:101},labels:[{name:'dsh:job'}]})
+  q.comments.length=0
+  q.api.jobs=true
+  const version='sha256:'+sha(JSON.stringify([g.repository,51,q.issue.title,q.issue.body]))
+  const job={kind:['','review','cpu','patch','trial','operation'][level],enabled:true,
+    ...(level<4?{}:{version,issue:51,expires:'2099-01-01T00:00:00Z',summary:'fixture',operation:'deploy',target:'demo',sha256:'b'.repeat(64)})}
+  const policy={schema:1,enabled:true,repository:g.repository,root,inbox:workspaceRoot,worker:'target',runner:sha('fixture'),jobs:{demo:job}}
+  const save=()=>writeFileSync(g.jobPolicyFile,JSON.stringify(policy))
+  save()
+  const runs=[]
+  q.services.shell={resolve:s=>s,execute:async spec=>({result:async()=>{
+    assert.ok(!spec.command.includes('echo BAD'))
+    assert.equal(spec.workdir,'/daily')
+    const req=JSON.parse(Buffer.from(spec.command.split(' ').at(-1),'base64url'))
+    runs.push(req)
+    const body='PASS demo '+req.task+' '+req.revision+'\n'
+    q.files.set('/workspace/checks/job-'+req.task+'-'+req.revision+'/result.txt',{body})
+    return {exitCode:0,stdout:{text:JSON.stringify({status:'passed',revision:req.revision,task:req.task,sha256:sha(body),commit:'d'.repeat(40)})}}
+  }})}
+  apply(q.ctx,q.settings)
+  return {...q,policy,savePolicy:save,runs}
+}
+
+for (const level of [1,2,3,4,5]) test('managed L'+level+' requires matching real receipt, assistant decision only for L5',async t=>{
+  const q=await jobsFixture(t,level)
+  const {task}=await q.poll()
+  assert.equal(task.github.job.level,level)
+  assert.equal(q.comments.length,1)
+  await assert.rejects(q.submit(task),/真实执行回执/)
+  const doRun=(rev=1)=>q.run(level===5?'operate':'run_job','target',{revision:rev})
+  await assert.rejects(q.run('run_job','qa',{revision:1}))
+  await assert.rejects(q.run(level===5?'run_job':'operate','target',{revision:1}))
+  if(level===5){
+    assert.equal((await doRun()).status,'pending_user')
+    assert.equal(q.runs.length,0)
+    assert.equal((await q.run('decisions','source')).items[0].action,'approve_job')
+    await assert.rejects(q.run('approve_job','target',{revision:1}))
+    assert.equal((await q.run('approve_job','source',{revision:1})).status,'authorized_once')
+    assert.equal(q.approvalCalls[0].agent.session.id,'source')
+  }
+  const result=await doRun()
+  assert.equal(result.revision,2)
+  await assert.rejects(doRun())
+  await doRun(2)
+  assert.equal(q.runs.length,1)
+  const evidence=[{path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'}]
+  await q.runTool('workspace_task',{action:'update', task_id:task.task_id,revision:2,
+    progress:'Verified',next:'Check',stage:'ready_for_review',checkpoint:{scope:task.subject, observation:'OK',
+    continuation:'criterion_checked', criterion_result:'met',evidence}},{from:'target'})
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  await q.run('accept','qa',{revision:3,note:'Rechecked'})
+  await q.run('publish','qa',{revision:4})
+  assert.equal(q.api.posts,2)
+  assert.deepEqual(q.api.closed,[])
+  assert.equal((await q.run('decisions','source')).items[0].action,'close')
+  await q.run('close','source',{revision:4})
+  assert.deepEqual(q.api.closed,[51])
+})
+
+test('unauthorized author, pause, changed recipe and revoked worker cannot authorize a command', async t=>{
+  const q=await jobsFixture(t,2)
+  q.issue.user.id=22
+  assert.equal((await q.poll()).status,'idle')
+  q.issue.user.id=101
+  q.addComment('/dsh pause')
+  assert.equal((await q.poll()).status,'idle')
+  q.comments.length=0
+  assert.equal((await q.poll()).status,'claimed')
+  q.policy.jobs.demo.enabled=false
+  q.savePolicy()
+  await assert.rejects(q.run('run_job','target',{revision:1}))
+  q.policy.jobs.demo.enabled=true
+  q.savePolicy()
+  q.save({workers:[]})
+  await assert.rejects(q.run('run_job','target',{revision:1}))
+  assert.deepEqual(q.runs,[])
+})
+
+test('unapproved L5 does not hold the slot and assistant digest includes the durable question',async t=>{
+  const q=await jobsFixture(t,5)
+  q.settings.taskRouting.notifySupervisor=true
+  apply(q.ctx,q.settings)
+  assert.equal((await q.poll()).status,'claimed')
+  assert.equal((await q.poll()).reason,'no_ready_card')
+  const summary=await q.runTool('workspace_request',{action:'digest'},{from:'source'})
+  assert.equal(summary.issues[0].action,'approve_job')
+  assert.equal(summary.issues[0].issue,51)
+  assert.deepEqual(q.runs,[])
 })

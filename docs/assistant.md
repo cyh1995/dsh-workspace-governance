@@ -1,0 +1,27 @@
+# 个人助理、完成回执和用户决定
+
+Agent 可以独立工作和结束。例行工作不等待助理上线。用户在主对话看到近期成果、证据及待决策项，只需处理需要自己决定的事项。
+
+## 接入日常工作
+
+1. 使用 prompt 模式、已有的固定角色和独立验收会话。将 `taskRouting.notifySupervisor` 设为 true。主会话同时负责汇总 Issue 时，两处 `supervisorSession` 要一致。工具权限沿用原配置。
+2. 已派发任务沿用原任务回执。没有派单的固定角色可用 `workspace_request report`，提供一句 `scope` 及 1 至 3 个 `evidence` 引用，每个引用含相对路径、行号和整行原文。插件核对后保存哈希。重复提交同一结论和证据沿用原记录。报告代表提交人声明，独立验收另看验收回执。
+3. 需要协调或批准时用 `workspace_request ask`，提交 `category` 和单行 `scope`，说明对象、动作、影响及当前缺口，避免凭据。类别有 gpu_test、gpu_production、download、install、service、access、other。插件只向已登记在线助理投递固定通知，原文留在工作区。离线或投递不明时保留原记录，不反复唤醒。
+4. 助理用 `workspace_request digest` 查看最近 24 小时的报告和工作区任务、待处理请求及队列决策。可用 ISO 时间 `since` 更改窗口。常规条目最多返回最近 30 条。待处理申请可单用 `list` 查；原申请人也能查本人结果。未配置固定路由时，助理可单用 `workspace_issue_queue decisions` 查队列。
+5. 对已有授权的 GPU 测试，助理按停令、资源和已有许可协调，`coordinate` 仅回报协调状态。其他请求由助理说明范围和影响，通过 `consult` 在主会话请求一次用户决定，或 `decline` 退回。答复绑定原请求 ID，仅回原角色。审批缺失、超时或拒绝都不能继续受限动作。生产许可、资源锁、下载和发信仍由原工具核验。插件不会拦截所有第三方工具的原生弹窗，也不会监听未登记会话。
+
+## 工单验收和关闭
+
+- 日常模式的 policy 返回 `visible_receipt_recommend`，历史双单模式为 `paired_receipt_recommend`。旧模板中的关闭文字不会触发直接关闭。升级前冻结旧发布动作，保留原台账和计划 ID。
+- QA 独立复核，再按同一版本 accept、publish。GitHub 回执含任务版本、署名、证据位置和摘要。状态变为 `pending_user`，日常队列释放名额。助理向用户报告工作结果、证据、剩余风险与是否建议关闭。未验收、证据不足或只在测试环境通过时说明缺口。
+- 用户要作决定时，助理用 `workspace_issue_queue close` 带原 issue 和 revision。插件在主会话展示一次审批，只有宿主返回 allowed-once 才能继续。拒绝或超时保留原单，不自动重试；授权前后复查原卡、版本、批准、回执与证据。关单请求结果不明时标记 reconcile，核对 GitHub，禁止盲重发。单独批准执行或发布不批准关单。
+- 该约束覆盖插件的 GitHub 关闭入口。其他客户端、网页或直接使用自有 GitHub 凭据的程序有各自的权限。共享账户下不能提供操作系统级隔离。
+
+## 按需接入受管任务
+
+可选的 `githubQueue.jobPolicyFile` 为两个工作区之外的本机 JSON 绝对路径。仅限已分开主目录和 inboxWorkspaceRoot 的日常队列，需要项目侧实现 `tools/issue_job.py`。不配置时保留原只读范围。此插件仓库不包含业务执行器。须审核安装的执行器、依赖、工作区、配置写权限与宿主执行权限。仅在维护人控制的本机使用。
+
+- 只处理可信账号建立且仅带 `dsh:job` 这一种队列标签的开放卡。标题以 `[job:任务名] ` 开头，正文 1 至 600 字写目标和验收条件。原有 `dsh:read-review` 卡仍需逐卡批准，不能调用受管执行器。两类共用已有定时、并发和冷却配置。
+- 策略包含 schema=1、repository、worker、root、inbox、runner（执行器原始字节 SHA-256）、enabled 和 jobs。每个任务配置需 enabled=true 及固定 kind。策略只允许本地配置授权的操作。修改策略随下次读取生效。L4、L5 必须额外绑定 issue、version（preview 返回的 revision）和带时区的 expires。L5 还要求助理使用 approve_job 在主会话请求用户批准，并绑定实际操作、目标、摘要和执行器版本。等待批准的 L5 不占日常执行名额。
+- Worker 按原 poll 结果里的 task.next 执行。L1 review 核对材料，L2 cpu 运行固定回归，L3 patch 读快照后提交精确替换，L4 trial 走已授权实验，使用 run_job。L5 operation 在用户批准后用 operate。任务来源只传版本、身份和结构化编辑，不将 Issue 正文拼成命令。旧定时提示应更新为识别 github.job 的版本。
+- 插件调用固定解释器 python 或 jobPython=python3，传入 `-I -B -X utf8 tools/issue_job.py run` 和一个 base64url 编码的 JSON 请求。执行器须独立核对本机策略、允许的操作与副作用，返回 task、revision、status 及证据。passed 必须匹配隔离区 `checks/job-<task>-<revision>/result.txt` 的 SHA-256 和首行 `PASS <name> <task> <revision>`。L3 还需 commit，pushed 仅表示实际推送成功。任务交验要引用该回执。pending 等原执行，source 等源文件审阅，blocked、failed 保留问题。执行结果未知时先查原始记录，不推定成功。

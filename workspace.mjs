@@ -48,7 +48,7 @@ function safeRelativePath(path) {
     parts.every(part => part && !part.startsWith('.') && !/[. ]$/u.test(part))
 }
 
-export async function workspaceFiles(ctx, workspaceRoot, exec) {
+export async function workspaceFiles(ctx, workspaceRoot, exec, callerRoot = workspaceRoot) {
   const { fs } = ctx
   const { signal } = exec
   signal.throwIfAborted()
@@ -58,7 +58,8 @@ export async function workspaceFiles(ctx, workspaceRoot, exec) {
   const root = await fs.resolve(cwd, { signal })
   const session = exec.agent?.session
   const activePath = session && ctx.get('workingDirectory')?.get(session)
-  if (!activePath || !fs.contains(root, await fs.resolve(activePath, { signal }))) {
+  const expected = callerRoot === workspaceRoot ? root : await fs.resolve(fs.processPathFromHostPath(callerRoot), { signal })
+  if (!activePath || !fs.contains(expected, await fs.resolve(activePath, { signal }))) {
     throw new Error('仅已配置工作区内的会话可以使用此工具。')
   }
   async function target(path) {

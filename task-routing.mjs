@@ -185,7 +185,7 @@ export function taskRouting(ctx, workspaceRoot, config) {
       if (receiptOnly(exec.agent)) {
         const id = exec.agent?.session?.id
         if (restricted.has(id) && verifiedSession(exec.agent, id)) {
-          if (['read', 'workspace_session_identity'].includes(exec.name)) return
+          if (['read', 'workspace_session_identity','workspace_request'].includes(exec.name)) return
           if (exec.name === 'workspace_task') {
             try { checkReceipt(exec.agent, exec.arguments); return } catch { /* Deny below. */ }
           }

@@ -6,6 +6,8 @@
 
 0.5.6 起，单纯查看进度可用 `workspace_task` 的 `action=read, brief=true`。只精简返回给模型的文本，保留目标对象、版本、停点、进展、领取时间和核查状态。任务存储、原始结果和证据校验不变。领取、续接和验收仍读完整原单。
 
+**0.6.0 变更**  日常队列和双单试点的 `publish` 只发布验收与关单建议。完成实际工作的 Agent 可以结束，最终关闭由用户决定。旧计划须先停用旧版发布动作，升级后回读 `write_back` 再恢复。详见[助理和受管任务](docs/assistant.md)。
+
 ## 适用场景
 
 | 需要解决的问题 | 提供的能力 |
@@ -20,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.5.8
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.0
 ```
 
-`v0.5.8` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.6.0` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -286,16 +288,16 @@ readOnlyPilot:
 仅在独立测试宿主、专用会话和新工作目录使用。沿用上节配置，把 `acceptedReceiptPilot` 替换为 `pairedReceiptPilot`，值为两个完整配置对象组成的数组。两单共用账号、路线和截止时间，每单分别锁定工单号、摘要和批准评论。两份已批准的正文均须明确包含“仅允许独立验收通过且核对证据后由双单试点插件发布固定回执并关闭本单。”只允许一个 Worker 和独立 Reviewer，`autoScan: false`、`writeBack: true`、`maxActive: 1`。短时接续测试可把策略文件的 `cooldownMinutes` 设为 0。正常队列与单卡行为保持不变。
 
 1. 在宿主管理端分别安排有限次数的唤醒。插件不登记定时。Worker 每次只调一次 `poll`，直接 `claim` 会被拒绝。仅凭调用记录无法判断唤醒来源，验收应检查宿主投递历史。
-2. Reviewer 用 `review_next` 取待验版本，独立复核后退回或通过。通过后用返回的版本调用 `publish`，不带备注。这一步会发送固定评论，重读授权、证据和评论，关闭该工单并回读状态。写权限须覆盖本仓库 Issues。
+2. Reviewer 用 `review_next` 取待验版本，独立复核后退回或通过。通过后用返回的版本调用 `publish`，不带备注。这一步只发布固定评论。用户在助理会话批准关闭后，插件再核对证据、关闭工单并回读状态。写权限须覆盖本仓库 Issues。
 3. 下一次轮询重读首单的关闭状态和回执，匹配后才可领第二单。两单结束返回 `pair_complete`。到期、暂停、证据变化、重开或写入不明时保留原任务查证。GitHub 评论与关单是两次请求，可能出现已评论但未关单。若本地有 `closing` 标记，先核对远端，禁止重发。关停试点时清空自领名单并停止该实例的计划。
 
 ### 日常只读队列（0.5.4，默认关闭）
 
-适合单账号、专用执行与验收会话。插件按 GitHub 标签发现新任务，领取时立即在原工单写下领取人、UTC 时间、任务 ID 和工单版本。验收人复核通过后再写一条固定回执并关单。GitHub 评论只证明领取，触发来源要核对宿主的计划投递和同轮工具记录。
+适合单账号、专用执行与验收会话。插件按 GitHub 标签发现新任务，领取时立即在原工单写下领取人、UTC 时间、任务 ID 和工单版本。验收人复核通过后再写一条固定回执和关单建议，等待用户批准。GitHub 评论只证明领取，触发来源要核对宿主的计划投递和同轮工具记录。
 
-在独立 profile 的 githubQueue 配置中启用 `readOnlyInbox: true`、`autoScan: true`、`writeBack: true`、`issueLabel: dsh:read-review`。账号只填一个实际连接账号的数字 ID 到 approverIds。配置三个互异的会话，routes 仅一条线路、一个 Worker，autoClaimWorkers 只列该 Worker。使用工作区外的 policyFile，maxActive 为 1，workers 可随时清空暂停自领。不要同时配置单卡、双卡或模拟模式。确认 policy 返回 `scan=read_only_inbox` 和 `write_back=visible_receipt_close`。
+在独立 profile 的 githubQueue 配置中启用 `readOnlyInbox: true`、`autoScan: true`、`writeBack: true`、`issueLabel: dsh:read-review`。账号只填一个实际连接账号的数字 ID 到 approverIds。配置三个互异的会话，routes 仅一条线路、一个 Worker，autoClaimWorkers 只列该 Worker。使用工作区外的 policyFile，maxActive 为 1，workers 可随时清空暂停自领。不要同时配置单卡、双卡或模拟模式。确认 policy 返回 `scan=read_only_inbox` 和 `write_back=visible_receipt_recommend`。
 
-1. 只对专用标签下的开放工单生效。沿用四段模板，停止条件以“允许只读队列发布领取回执，独立验收通过后写回并关闭本单。”开头。可信账号在原卡发布该版本 preview 给出的 ready 指令。修改卡片需要重新审定，已领取时暂停查证。领取人不得替自己批准。
+1. 只对专用标签下的开放工单生效。沿用四段模板，停止条件以“允许只读队列发布领取回执，独立验收通过后写回，由用户决定是否关闭。”开头。可信账号在原卡发布该版本 preview 给出的 ready 指令。修改卡片需要重新审定，已领取时暂停查证。领取人不得替自己批准。
 2. 宿主管理端分别为 Worker 和 Reviewer 设计划。Worker 每轮只调一次 poll，直接 claim 被禁。只允许读文件、使用队列及原任务回执。使用隔离工作区，仅放本次允许核查的材料。同账号共享的磁盘与凭据仍需由宿主管理。只可运行一套连接该队列的宿主。
 3. 待验和已验未关均占用名额。review_next 返回 review 时独立复算，按版本退回或通过。通过后以新版本 publish，不附备注。若中断后返回 awaiting_publish，按原版本查证再发布。关闭结果不明时保留原任务，不重发。回执缺失、变更或暂停时查原卡与原宿主。空队列静默，不建立新计划。
 4. 插件自身不创建定时、不接管生产、不派发其它工作。是否持续运行由宿主计划决定。停止时先清空 workers，核查在途单，保留投递历史，按需在宿主关闭对应计划。
@@ -306,7 +308,7 @@ readOnlyPilot:
 
 在日常宿主创建两个专用普通会话，标题分别设为 `Issue · 接单`、`Issue · 验收`。将两个 ID 分别用于只读队列的唯一 Worker 和 Reviewer。不得与日常派单角色或主管复用 ID。给 `githubQueue.inboxWorkspaceRoot` 指定独立材料目录的绝对路径，两个会话都以该目录为 cwd。顶层 `workspaceRoot` 仍指向日常工作区。保留原路由和策略文件保护，停用旧实例的自领和计划后再启用新计划。同一仓库只运行一套队列。
 
-- 真实领取后显示 `#42 · 接单 · 已领取`。交验、退回、续办、验收及发布随工具成功结果改名。仅成功关单并保存回执后才显示 `#42 · 验收 · 已关闭`。
+- 真实领取后显示 `#42 · 接单 · 已领取`。交验、退回、续办、验收及发布随工具成功结果改名。提交关闭建议后显示 `#42 · 验收 · 待用户批准`，最终状态以 GitHub 为准。
 - 新单复用原来的两个会话，空轮保持上次标题。建议在原会话保留单号、原卡链接与处理结论。旧宿主的会话历史仍在原宿主。
 - 标题只展示本会话最近动作。手动换成自定义名称会停止自动更新，恢复上述初始名即可重新启用。缺少宿主 `sessionTitle` 服务时保留固定名称，工单照常处理。改名不调用模型，不发送消息。
 - 仅使用本机目录。插件分开读取任务记录、证据及在途名额，限制两个会话的工具。运行时沿用同一宿主与系统账户。由宿主管理凭据和访问边界，勿把密钥放在材料目录。排障时以原卡、真实会话和宿主投递为据。

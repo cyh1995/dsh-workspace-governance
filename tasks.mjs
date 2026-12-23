@@ -1,3 +1,4 @@
+import { requireJobProof } from './job-proof.mjs'
 import { randomUUID } from 'node:crypto'
 import { checkCitations, CITATION, jsonTool, text, workspaceFiles } from './workspace.mjs'
 import { foldTaskReads, MAX_REQUIRED_READS, readCheckOwner, readProgress, requiredReadPaths, sameRequiredReads, sessionEvents } from './task-reads.mjs'
@@ -290,6 +291,7 @@ export function taskTool(ctx, workspaceRoot, currentRulesVersion, reviewLinkedTr
           ? await checkTaskCheckpoint(files, prior.subject, stage, args.checkpoint) : prior.checkpoint
         review = { review_required: true, acceptance, ...(checkpoint ? { checkpoint } : {}) }
       }
+      if (prior.github?.job && stage === 'ready_for_review') requireJobProof(prior, review.checkpoint?.evidence)
       if (linkedTrial && stage === 'ready_for_review' && review.checkpoint?.criterion_result === 'met') {
         if (!prior.links?.trial_id) throw new Error('先绑定试验，再收集同一次运行的产物回执。')
         review.trial_execution = await reviewLinkedTrial(prior, exec)
