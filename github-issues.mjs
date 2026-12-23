@@ -38,6 +38,11 @@ export function githubIssues(repository, tokenEnv) {
     issue: (number, signal) => request(`${root}/${number}`, signal),
     issues: (label, signal) => pages(root, { state: 'open', labels: label, sort: 'created', direction: 'asc' }, signal),
     comments: (number, signal) => pages(`${root}/${number}/comments`, {}, signal),
+    recent: async signal => {
+      const rows = await request(root + '?state=open&sort=created&direction=desc&per_page=100', signal)
+      if (!Array.isArray(rows)) throw new Error('GitHub 列表响应格式异常。')
+      return rows
+    },
     viewer: signal => request('/user', signal),
     comment: (number, body, signal) => request(`${root}/${number}/comments`, signal, 'POST', { body }),
     close: (number, signal) => request(`${root}/${number}`, signal, 'PATCH', { state: 'closed', state_reason: 'completed' }),

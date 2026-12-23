@@ -58,7 +58,7 @@ export function inboxSessions(ctx, daily, config, routing) {
       if (previous === title) return
       // Renaming the session by hand opts it out until the operator restores its base name.
       if (previous !== 'Issue · ' + role &&
-          !new RegExp('^#[1-9][0-9]* · ' + role + ' · (已领取|续办|已提交|等待|受阻|复核中|已退回|待发布|待用户批准|已关闭)$', 'u').test(previous)) return
+          !new RegExp('^#[1-9][0-9]* · ' + role + ' · (已领取|续办|已提交|等待|受阻|复核中|已退回|待发布|待用户批准|已核查|已关闭)$', 'u').test(previous)) return
       titles.rename(session, title)
     } catch {
       ctx.logger.warn?.('Issue 会话标题未更新，原任务结果仍有效。')
@@ -72,6 +72,8 @@ export function inboxSessions(ctx, daily, config, routing) {
         if (args.action === 'update' && value.github?.read_only_inbox) {
           display(exec, value.github.issue_number, { ready_for_review: '已提交', waiting: '等待', blocked: '受阻' }[value.stage])
         }
+      } else if (value.status === 'assessed' && args.action === 'publish') {
+        display(exec, args.issue, '已核查')
       } else if (value.status === 'pending_user' && args.action === 'publish') {
         // QA can recommend closure, but the final decision belongs to the user.
         display(exec, args.issue, '待用户批准')

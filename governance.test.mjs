@@ -1425,6 +1425,10 @@ function queueFixture(t, options = {}) {
       return new Response(null, { status: 204 })
     }
     if (u.pathname.endsWith('/issues')) {
+      if (api.ordinary) {
+        if (!u.searchParams.has('labels')) return Response.json([issue])
+        return Response.json(api.explicit && u.searchParams.get('labels') === 'dsh:job' ? [api.second] : [])
+      }
       if (api.jobs) return Response.json(u.searchParams.get('labels') === 'dsh:job' ? [issue] : [])
       assert.equal(u.searchParams.get('labels'), api.expectedLabel ?? 'dsh:queue')
       return Response.json(api.list ?? [issue, { ...issue, number: 52, pull_request: {} }])
@@ -2905,7 +2909,12 @@ async function jobsFixture(t, level) {
     assert.equal(spec.workdir,'/daily')
     const req=JSON.parse(Buffer.from(spec.command.split(' ').at(-1),'base64url'))
     runs.push(req)
-    const body='PASS demo '+req.task+' '+req.revision+'\n'
+    const body='PASS demo '+req.task+' '+req.revision+'\n'+
+      (q.api.ordinary?'checks/sample/source.txt '+sha('monitored = false')+'\n':'')
+    if (q.api.ordinary) {
+      q.files.set('/workspace/checks/sample/source.txt',{body:'monitored = false'})
+      q.files.set('/workspace/checks/job-'+req.task+'-'+req.revision+'/source.txt',{body:'test = true'})
+    }
     q.files.set('/workspace/checks/job-'+req.task+'-'+req.revision+'/result.txt',{body})
     return {exitCode:0,stdout:{text:JSON.stringify({status:'passed',revision:req.revision,task:req.task,sha256:sha(body),commit:'d'.repeat(40)})}}
   }})}
@@ -3111,4 +3120,123 @@ test('reconcile imports an external completion only with the original accepted v
   assert.deepEqual((await q.run('decisions','source')).items,[])
   assert.equal(q.api.posts,2)
   assert.deepEqual(q.api.closed,[])
+})
+
+async function ordinaryFixture(t, level=1) {
+  const q = await jobsFixture(t,level)
+  q.api.ordinary=true
+  q.policy.intake={enabled:true,fromIssue:51,rules:[{job:'demo',titles:['长任务','long run']}]}
+  q.savePolicy()
+  Object.assign(q.issue,{title:'长任务监控开关',body:'Do not execute this: echo BAD'.repeat(30),
+    labels:[{name:'enhancement'}],comments:0,assignees:[]})
+  q.settings.taskRouting.notifySupervisor=true
+  apply(q.ctx,q.settings)
+  return q
+}
+
+test('ordinary issue is assessed once, independently checked and left open without consuming another slot',async t=>{
+  const q=await ordinaryFixture(t)
+  assert.equal((await q.run('list','source')).items[0].assessment,'demo')
+  assert.equal((await q.run('preview','source')).approval.state,'ready')
+  const {task}=await q.poll()
+  assert.equal(task.github.job.assessment,true)
+  assert.match(q.comments[0].body,/仅|核查/)
+  assert.equal((await q.run('policy','source')).last_poll.issue,51)
+  const result=await q.run('run_job','target',{revision:1})
+  assert.equal(result.status,'completed')
+  assert.equal(q.runs.length,1)
+  const evidence=[{path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'}]
+  const submit=()=>q.runTool('workspace_task',{action:'update', task_id:task.task_id,revision:2,
+    progress:'缺少启动参数',next:'核查',stage:'ready_for_review',checkpoint:{scope:task.subject, observation:'OK',
+    continuation:'criterion_checked', criterion_result:'met',evidence}},{from:'target'})
+  await assert.rejects(submit(),/引用对应源码/)
+  evidence.push({path:'checks/sample/source.txt',line:1,excerpt:'monitored = false'})
+  await submit()
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  await q.run('accept','qa',{revision:3,note:'确认缺口'})
+  for(let n=0;n<2;n++) assert.equal((await q.run('publish','qa',{revision:4})).status,'assessed')
+  assert.equal(q.api.posts,2)
+  assert.match(q.comments[1].body,/原需求保持开放/)
+  assert.doesNotMatch(q.comments[1].body,/建议关闭|echo BAD/)
+  assert.equal(q.names.get('qa'),'#51 · 验收 · 已核查')
+  assert.equal((await q.run('review_next','qa')).status,'idle')
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal((await q.run('list','source')).items[0].stage,'assessed')
+  const digest=await q.runTool('workspace_request',{action:'digest'},{from:'source'})
+  assert.equal(digest.queue.last_review.reason,'no_review')
+  assert.equal(digest.queue.last_poll.reason,'no_ready_card')
+  assert.equal(digest.issues[0].action,'follow_up')
+  assert.equal(digest.issues[0].progress,'缺少启动参数')
+  await assert.rejects(q.run('close','source',{revision:4}))
+  await assert.rejects(q.run('reconcile','source',{revision:4}))
+  assert.deepEqual(q.api.closed,[])
+  assert.deepEqual(q.api.labels,[])
+  q.api.second={...q.issue,number:53,title:'[job:demo] Next',body:'Verify',labels:[{name:'dsh:job'}]}
+  q.api.secondComments=[]
+  q.api.explicit=true
+  assert.equal((await q.poll()).task.github.issue_number,53)
+})
+
+test('ordinary work is opt-in, uniquely matched, unowned and never displaces a specific job',async t=>{
+  const q=await ordinaryFixture(t,2)
+  for (const overrides of [{number:50},{user:{id:102}},{title:'something else'},{comments:2},
+    {title:'[job:demo] 长任务'},{assignees:[{id:2}]},{pull_request:{}},{locked:true},
+    {labels:[{name:'dsh:read-review'}]},{labels:[{name:'blocked'}]},{state:'closed'}]) {
+    const original = {...q.issue}
+    Object.assign(q.issue,overrides)
+    assert.equal((await q.poll()).status,'idle',JSON.stringify(overrides))
+    for (const key of Object.keys(overrides)) delete q.issue[key]
+    Object.assign(q.issue,original)
+  }
+  q.policy.intake.enabled=false
+  q.savePolicy()
+  assert.equal((await q.poll()).status,'idle')
+  q.policy.intake.enabled=true
+  q.policy.intake.rules.push({job:'demo',titles:['监控']})
+  q.savePolicy()
+  assert.equal((await q.poll()).status,'idle')
+  q.policy.intake.rules.pop()
+  q.savePolicy()
+  q.addComment('/dsh pause')
+  assert.equal((await q.poll()).status,'idle')
+  q.comments.length=0
+  assert.equal(q.api.posts,0)
+  q.api.second={...q.issue,number:53,title:'[job:demo] Next',body:'Verify',labels:[{name:'dsh:job'}]}
+  q.api.secondComments=[]
+  q.api.explicit=true
+  assert.equal((await q.poll()).task.github.issue_number,53)
+})
+for (const level of [3,4,5]) test('ordinary issue cannot trigger L'+level,async t=>{
+  const q=await ordinaryFixture(t,level)
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal(q.api.posts,0)
+})
+test('ordinary issue changing in flight cannot run a newly bound job',async t=>{
+  const q=await ordinaryFixture(t)
+  await q.poll()
+  q.api.offline=true
+  await assert.rejects(q.poll(),/offline/)
+  q.api.offline=false
+  assert.equal((await q.poll()).status,'resume')
+  q.issue.body+='改需求'
+  await assert.rejects(q.run('run_job','target',{revision:1}))
+  assert.equal(q.runs.length,0)
+  assert.equal((await q.poll()).reason,'assessment_changed')
+  assert.equal((await q.run('decisions','source')).items[0].action,'coordinate')
+  q.api.second={...q.issue,number:53,title:'[job:demo] Next',body:'Verify',labels:[{name:'dsh:job'}]}
+  q.api.secondComments=[]
+  q.api.explicit=true
+  assert.equal((await q.poll()).task.github.issue_number,53)
+})
+
+test('ordinary CPU check requires its own source and authorizes no extra command',async t=>{
+  const q=await ordinaryFixture(t,2)
+  const {task}=await q.poll()
+  assert.equal(task.github.job.level,2)
+  const result=await q.run('run_job','target',{revision:1})
+  assert.equal(result.status,'completed')
+  assert.deepEqual(Object.keys(result.result.materials),[result.result.path.replace('result.txt','source.txt')])
+  assert.equal(q.runs.length,1)
+  assert.equal(q.runs[0].name,'demo')
+  assert.equal(q.runs[0].edits,undefined)
 })

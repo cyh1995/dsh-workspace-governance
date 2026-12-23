@@ -1,3 +1,4 @@
+import { assessmentSources, intakeJob, intakeRules } from './issue-intake.mjs'
 // Opt-in jobs reuse the inbox's ownership, optimistic versions, QA and publication.
 // Neither a label nor prose supplies a command, a path or a grant.
 import { createHash } from 'node:crypto'
@@ -37,30 +38,41 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     }
     return { p, hash: sha(raw) }
   }
+  function intake(issue) {
+    const {p} = policy()
+    return intakeJob(p, issue, config.approverIds)
+  }
+  function shortlist() {
+    const {p} = policy()
+    if (!intakeRules(p).length) return
+    return issue => intakeJob(p, issue, config.approverIds)
+  }
   function resolve(issue, revision) {
-    const name = /^\[job:([a-z][a-z0-9_-]{0,31})\] /u.exec(issue.title)?.[1]
-    if (!name || !config.approverIds.includes(issue.user?.id)) return
+    const ordinary = !issue.labels.some(l => l.name === JOB_LABEL)
     const { p, hash } = policy()
+    const name = ordinary ? intakeJob(p, issue, config.approverIds) : /^\[job:([a-z][a-z0-9_-]{0,31})\] /u.exec(issue.title)?.[1]
+    if (!name || !config.approverIds.includes(issue.user?.id)) return
     if (p.enabled !== true || !Object.hasOwn(p.jobs, name)) return
     const recipe = p.jobs[name]
     const level = Object.hasOwn(levels, recipe?.kind) && levels[recipe.kind]
+    if (ordinary && level > 2) return
     if (!level || recipe.enabled !== true || (recipe.issue != null && recipe.issue !== issue.number) ||
         (recipe.version != null && recipe.version !== revision)) return
     if (level >= 4 && (recipe.issue !== issue.number || recipe.version !== revision ||
         !(Date.parse(recipe.expires) > Date.now()))) return
-    const binding = sha(JSON.stringify([p.runner, p.worker, p.root, p.inbox, name, recipe]))
-    return { name, level, binding, hash, runner: p.runner }
+    const binding = sha(JSON.stringify([p.runner, p.worker, p.root, p.inbox, name, recipe, ...(ordinary ? [p.intake] : [])]))
+    return { name, level, binding, hash, runner: p.runner, ordinary }
   }
   function authorize(issue, plan, approval) {
     const job = resolve(issue, plan.revision)
     // An explicit pause, edited approval or stale version takes precedence over class grants.
     if (!job || !['awaiting_approval','ready'].includes(approval.state)) return { state: 'job_not_authorized' }
     const { name, level, binding } = job
-    return { ...approval, state: 'ready', actor: 'policy:' + name, job: { name, level, binding } }
+    return { ...approval, state: 'ready', actor: 'policy:' + name, job: { name, level, binding, ...(job.ordinary ? { assessment:true } : {}) } }
   }
   function status() {
     const { p } = policy()
-    return { enabled: p.enabled === true, jobs: Object.keys(p.jobs).filter(k =>
+    return { enabled: p.enabled === true, intake: intakeRules(p).map(r => r.job), jobs: Object.keys(p.jobs).filter(k =>
       namePattern.test(k) && p.jobs[k]?.enabled === true && Object.hasOwn(levels, p.jobs[k].kind)) }
   }
   async function run(found, snapshot, args, exec, files, recheck) {
@@ -109,6 +121,7 @@ export function managedJobs(ctx, root, inboxRoot, config) {
       }
       await recheck()
       const receipt = { path, sha256: proof.sha256, revision: record.revision }
+      if (job.assessment) receipt.materials = await assessmentSources(job, files, path, proof.content)
       if (job.level === 3) {
         if (!/^[a-f0-9]{40}$/u.test(result.commit)) throw new Error('缺少分支提交。')
         receipt.commit = result.commit
@@ -128,5 +141,5 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     return 'L5 #' + issue.number + ' · ' + job.name + ' · ' + recipe.operation + ' · ' + recipe.target +
       ' · ' + recipe.summary + ' · SHA256 ' + recipe.sha256 + ' · ' + revision
   }
-  return { authorize, status, run, describe }
+  return { authorize, status, run, describe, intake, shortlist }
 }

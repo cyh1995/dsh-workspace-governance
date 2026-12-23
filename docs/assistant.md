@@ -29,3 +29,26 @@ v0.6.1 修复了助理读取待决工单和无检查点任务时的输出校验�
 - 策略包含 schema=1、repository、worker、root、inbox、runner（执行器原始字节 SHA-256）、enabled 和 jobs。每个任务配置需 enabled=true 及固定 kind。策略只允许本地配置授权的操作。修改策略随下次读取生效。L4、L5 必须额外绑定 issue、version（preview 返回的 revision）和带时区的 expires。L5 还要求助理使用 approve_job 在主会话请求用户批准，并绑定实际操作、目标、摘要和执行器版本。等待批准的 L5 不占日常执行名额。
 - Worker 按原 poll 结果里的 task.next 执行。L1 review 核对材料，L2 cpu 运行固定回归，L3 patch 读快照后提交精确替换，L4 trial 走已授权实验，使用 run_job。L5 operation 在用户批准后用 operate。任务来源只传版本、身份和结构化编辑，不将 Issue 正文拼成命令。旧定时提示应更新为识别 github.job 的版本。
 - 插件调用固定解释器 python 或 jobPython=python3，传入 `-I -B -X utf8 tools/issue_job.py run` 和一个 base64url 编码的 JSON 请求。执行器须独立核对本机策略、允许的操作与副作用，返回 task、revision、status 及证据。passed 必须匹配隔离区 `checks/job-<task>-<revision>/result.txt` 的 SHA-256 和首行 `PASS <name> <task> <revision>`。L3 还需 commit，pushed 仅表示实际推送成功。任务交验要引用该回执。pending 等原执行，source 等源文件审阅，blocked、failed 保留问题。执行结果未知时先查原始记录，不推定成功。
+
+## 普通工单初查
+
+v0.6.3 在原有受管队列上提供可选的普通 Issue 初查。日常的两个计划、名单、并发和冷却沿用原值。先处理已派工作和明确授权单。空闲时，Worker 查看最近创建的 100 条开放记录，在符合条件的工单中先处理较早的一张。只在配置了有效规则时额外读一次列表，无需新开定时计划。Worker 领取和 QA 复核都在原 Issue 留名，不改标签，不建子单。
+
+在外部 jobs.json 顶层加入下列字段。示例假设已在 jobs 中登记并启用名为 source_review 的只读材料核查。fromIssue 是最小单号，titles 为标题中的任一关键词。初次接入应选定近期单号，避免翻动历史记录。
+
+~~~json
+{
+  "intake": {
+    "enabled": true,
+    "fromIssue": 42,
+    "rules": [
+      { "job": "source_review", "titles": ["导出图片", "导出尺寸"] }
+    ]
+  }
+}
+~~~
+
+- 只处理可信账号创建、尚未指派、无评论、未锁定的普通 Issue。可无标签或仅有 bug、enhancement。标题最多 220 字符，正文 JSON 编码后最多 4096 字节。须唯一匹配一条规则。旧只读审批单、显式任务、暂停单和 PR 不走初查。最多 16 条规则，每条最多 16 个关键词，每个 2 到 64 个字符。
+- 仅限现有 review 或 cpu 任务。review 回执须列出材料相对路径和 SHA-256，cpu 须提供同目录 source.txt。命令、文件和依据由本地登记的执行器决定。交验至少引用本次 result.txt 和对应源码或材料。独立 QA 核对版本和实际结论后发布。不会据此建议关闭原单。
+- 助理用 digest 查看最近 24 小时的 follow_up，说明实际发现、证据和后续工作。可用 decisions 指定原单查看旧记录。完整分析保留在本地，GitHub 只写固定回执和证据指纹。同一原单不自动重复初查。后续修复可另按原流程派发。
+- policy 的 last_poll、last_review 和 digest.queue 记录本插件实例最近的实际查询，重载时清空。cooldown 的 next_eligible 是最早可领取时间，实际触发看宿主计划。无记录不能推断定时器是否运行。核查中原单或授权改变会停止旧核查，保留记录。断网不释放在途名额。将 intake.enabled 设为 false 即可停用普通单初查。

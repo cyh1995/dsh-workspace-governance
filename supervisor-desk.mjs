@@ -83,7 +83,9 @@ export function supervisorDesk(ctx, root, config, issueSummary) {
         const digest = {total:items.length,items:items.sort((a,b) => b.at.localeCompare(a.at)).slice(0,30)}
         if (issueSummary) {
           try {
-            digest.issues = (await issueSummary(exec)).items
+            const summary = await issueSummary(exec,since)
+            digest.issues = summary.items
+            if (summary.queue) digest.queue = summary.queue
             digest.total += digest.issues.length
           }
           catch { exec.signal.throwIfAborted(); digest.issues_error = '工单汇总暂不可读，请查原队列。' }
