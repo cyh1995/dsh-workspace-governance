@@ -2936,6 +2936,7 @@ for (const level of [1,2,3,4,5]) test('managed L'+level+' requires matching real
     assert.equal(q.runs.length,0)
     assert.equal((await q.run('decisions','source')).items[0].action,'approve_job')
     await assert.rejects(q.run('approve_job','target',{revision:1}))
+    await assert.rejects(q.run('approve_job','source',{revision:1,user_approved:true}),/仅适用/)
     assert.equal((await q.run('approve_job','source',{revision:1})).status,'authorized_once')
     assert.equal(q.approvalCalls[0].agent.session.id,'source')
   }
@@ -3027,64 +3028,105 @@ async function recommendedIssue(t) {
   }
   delete q.services.approval
   return {...q,events,log,user,recommend,task,
-    close:()=>q.run('close','source',{revision:3,note:'允许关闭 #51'}),
+    close:(approved=true)=>q.run('close','source',{revision:3,user_approved:approved}),
     reconcile:()=>q.run('reconcile','source',{revision:3})}
 }
 
-test('a direct reply to the single close recommendation works with approval prompts disabled',async t=>{
-  const q=await recommendedIssue(t)
-  q.recommend()
-  q.user('允许关闭')
-  assert.equal((await q.close()).status,'closed')
-  const record=JSON.parse(q.files.get('/workspace/runtime/dsh-governance/tasks/'+q.task.task_id+'.json').body)
-  assert.equal(record.github_publication.decision.source,'user_message')
-  assert.equal(record.github_publication.decision.explicit,false)
-  assert.equal(q.approvalCalls.length,0)
-  await assert.rejects(q.close())
-  assert.deepEqual(q.api.closed,[51])
-})
-
-test('only visible recommendations count and appended DSH runtime context cannot grant or hide consent',async t=>{
-  const q=await recommendedIssue(t)
-  q.user('允许关闭 #51','runtime-context')
-  await assert.rejects(q.close())
-  q.log('assistant/message',{message:{content:[
-    {type:'reasoning',text:'建议关闭 #51'},{type:'text',text:'已完成。'}]}})
-  q.user('允许关闭')
-  await assert.rejects(q.close())
-  q.log('assistant/message',{message:{content:[
-    {type:'reasoning',text:'另有 #53'},{type:'text',text:'证据已核对，建议关闭 #51。'}]}})
-  q.log('turn/end',{})
-  q.log('turn/start',{})
-  q.user('允许关闭')
-  q.user('updated context','runtime-context')
-  assert.equal((await q.close()).status,'closed')
-  assert.deepEqual(q.api.closed,[51])
-})
-
-test('explicit issue consent does not approve a different issue, a relay, a question or an old turn',async t=>{
-  const q=await recommendedIssue(t)
-  await assert.rejects(q.close(),/无交互审批/)
-  q.recommend('关闭 #51 还是 #53？')
-  q.user('允许关闭')
-  await assert.rejects(q.close())
-  for(const text of ['同意关闭 #52','关闭#51吗？','不要关闭 #51','同意关闭 #51 和 #53','他说允许关闭 #51','好']) {
-    q.user(text)
+// The assistant's semantic decision is supplied by the fixture. These tests
+// exercise the plugin boundary, not a model's ability to interpret language.
+for (const reply of ['批准关闭','行，就这么办👍','前面那个收了，接着做下一项','Yes, go ahead.', '可以\n顺便看一下进度']) {
+  test('a natural reply works without a template or second approval: '+reply,async t=>{
+    const q=await recommendedIssue(t)
+    q.recommend('刚才两件事都讲完了，第一件可以收尾。')
+    q.user(reply)
+    q.user('runtime details','runtime-context')
+    assert.equal((await q.close()).status,'closed')
+    const record=JSON.parse(q.files.get('/workspace/runtime/dsh-governance/tasks/'+q.task.task_id+'.json').body)
+    assert.equal(record.github_publication.decision.source,'assistant_interpretation')
+    assert.equal(record.github_publication.decision.seq,q.events.at(-2).seq)
+    assert.equal(JSON.stringify(record.github_publication.decision).includes(reply),false)
+    assert.equal(q.approvalCalls.length,0)
     await assert.rejects(q.close())
-  }
-  q.user('允许关闭 #51','agent-message')
-  await assert.rejects(q.close())
-  q.user('同意关闭 #51')
-  q.log('turn/end',{})
-  await assert.rejects(q.close())
-  q.log('turn/start',{})
-  q.user('允许关闭 #51')
-  q.events.at(-1).time-=3600000
-  await assert.rejects(q.close())
-  assert.deepEqual(q.api.closed,[])
-  q.user('同意关闭 #51。')
+    assert.deepEqual(q.api.closed,[51])
+  })
+}
+
+test('two pending issues and an unrelated follow-up do not block a contextual decision',async t=>{
+  const q=await recommendedIssue(t)
+  q.api.list=[q.issue,q.api.second]
+  const second=await q.poll()
+  await q.submit(second.task)
+  await q.run('accept','qa',{issue:53,revision:2,note:'checked'})
+  await q.run('publish','qa',{issue:53,revision:3})
+  q.recommend('#51 刚验完，#53 也有进展。')
+  q.user('验完的那张就这样吧，另一张我再想想。')
+  assert.equal((await q.run('decisions','source',{issue:undefined})).items.length,2)
   assert.equal((await q.close()).status,'closed')
   assert.deepEqual(q.api.closed,[51])
+  assert.equal(q.api.second.state,'open')
+  assert.equal(q.approvalCalls.length,0)
+})
+
+test('one user turn can approve multiple targets selected by the assistant',async t=>{
+  const q=await recommendedIssue(t)
+  q.api.list=[q.issue,q.api.second]
+  const second=await q.poll()
+  await q.submit(second.task)
+  await q.run('accept','qa',{issue:53,revision:2,note:'checked'})
+  await q.run('publish','qa',{issue:53,revision:3})
+  q.user('都处理了吧')
+  assert.equal((await q.close()).status,'closed')
+  assert.equal((await q.run('close','source',{issue:53,revision:3,user_approved:true})).status,'closed')
+  assert.deepEqual(q.api.closed,[51,53])
+})
+
+test('a decision is not inferred from the presence of a message, a note or a status query',async t=>{
+  const q=await recommendedIssue(t)
+  q.user('我只想知道为什么没关')
+  assert.equal((await q.close(false)).status,'kept_open')
+  assert.equal((await q.run('close','source',{revision:3,note:'允许关闭 #51'})).status,'interpret')
+  assert.deepEqual(q.api.closed,[])
+  assert.equal(q.approvalCalls.length,0)
+  q.user('可以')
+  const missing=await q.run('close','source',{revision:3})
+  assert.equal(missing.status,'interpret')
+  assert.equal((await q.close(true)).status,'closed')
+})
+
+test('source is required, runtime context, relays and old turns cannot supply a decision',async t=>{
+  const q=await recommendedIssue(t)
+  await assert.rejects(q.close(),/直接输入/)
+  for(const kind of ['runtime-context','agent-message','schedule','plugin:test']) {
+    q.user('批准关闭 #51',kind)
+    await assert.rejects(q.close(),/直接输入/)
+  }
+  q.user('好')
+  q.log('turn/end',{})
+  await assert.rejects(q.close(),/直接输入/)
+  q.log('turn/start',{})
+  await assert.rejects(q.close(),/直接输入/)
+  q.user('可以')
+  q.user('do something else','agent-message')
+  await assert.rejects(q.close(),/直接输入/)
+  assert.deepEqual(q.api.closed,[])
+})
+
+test('current direct input can include attachments and long work in the same turn',async t=>{
+  const q=await recommendedIssue(t)
+  q.log('user/message',{source:{kind:'user'},content:[{type:'text',text:'👌'},{type:'image'}]})
+  q.events.at(-1).time-=3600000
+  q.log('assistant/message',{message:{content:[{type:'tool-call',name:'workspace_request'}]}})
+  assert.equal((await q.close()).status,'closed')
+})
+
+test('a conversational decision does not waive QA evidence, target revision or the role',async t=>{
+  const q=await recommendedIssue(t)
+  q.user('可以')
+  await assert.rejects(q.run('close','qa',{revision:3,user_approved:true}),/主管/)
+  await assert.rejects(q.run('close','source',{revision:2,user_approved:true}),/变化/)
+  q.put('fixture.md',{verified:false})
+  await assert.rejects(q.close(),/验收证据/)
+  assert.deepEqual(q.api.closed,[])
 })
 
 test('a cancellation while persisting consent prevents the GitHub mutation',async t=>{

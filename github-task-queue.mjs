@@ -1,4 +1,4 @@
-import { closeConsent } from './issue-consent.mjs'
+import { currentUserInput } from './issue-consent.mjs'
 import { notifyRole, recordNames, userDecision } from './supervisor-desk.mjs'
 import { managedJobs, JOB_LABEL } from './managed-jobs.mjs'
 import { requireJobProof } from './job-proof.mjs'
@@ -745,12 +745,14 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
   }
   const tool = jsonTool({
     name: 'workspace_issue_queue',
-    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 将确切版本的回执写回已配置仓库。',
+    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 写回验收回执。助理按上下文判断用户是否同意关闭具体工单，确认同意才用 close 并传 user_approved=true。禁止让用户复述编号或口令。',
     properties: {
       action: { type: 'string', enum: [...ACTIONS, ...(reviewedPublication ? ['decisions','close','reconcile'] : []), ...(jobs ? ['run_job','operate','approve_job'] : [])] },
       ...(jobs ? { edits: { type: 'array', maxItems: 6, items: { type: 'object', properties: {
         path: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       }, required: ['path','before','after'], additionalProperties: false } } } : {}),
+      ...(reviewedPublication ? { user_approved: { type:'boolean',
+        description:'仅 close 使用。你根据用户原话和对话上下文判定用户是否同意关闭该单。批准为 true，未批准为 false。用户无须输入编号、固定措辞或这个字段。' } } : {}),
       issue: { type: 'integer', minimum: 1 },
       revision: { type: 'integer', minimum: 1, description: 'publish、accept、return 使用最近一次原任务回执版本' },
       note: { type: 'string', description: '验收备注，或明确可以公开到本仓库的简短进展。' },
@@ -1014,21 +1016,26 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       requireReady(record,snapshot)
       return jobs.describe(snapshot.issue,snapshot.plan.revision)
     }
-    const operation = await verify()
-    const reason = closing ? '仅关闭 ' + repository + ' #' + number + ' · ' + record.subject +
-      ' · QA ' + safeNote(record.github_review.note).slice(0,240) + ' · 证据 ' + record.github.url +
-      '#issuecomment-' + record.github_publication.comment_id + ' · 版本 ' + revision : operation
-    const direct = async () => {
-      if (!closing) return
-      const input = closeConsent(exec.agent.session, record)
-      if (!input || input.explicit) return input
-      const pendingItems = await decision(files,{action:'decisions'},exec)
-      const items = pendingItems.items.filter(item => item.action !== 'follow_up')
-      if (items.length === 1 && items[0].issue === number &&
-          items[0].revision === revision && items[0].action === 'close') return input
+    // The assistant, not a phrase matcher, resolves the user's intent and targets.
+    // Keep the issue number and revision internal. Never use this signal for L5.
+    const input = closing && currentUserInput(exec.agent.session)
+    if (args.user_approved !== undefined && !closing) throw new Error('对话关单决定仅适用于 close。')
+    if (closing && args.user_approved === false) return {status:'kept_open',issue:number}
+    if (closing && input && args.user_approved !== true) {
+      return {status:'interpret',issue:number,revision,
+        next:'请你结合本轮用户原话和上下文判断。若已同意，直接带 user_approved=true 调 close，无需向用户再确认。未同意则保留开放。'}
     }
-    const consent = await direct()
-    if (!consent && !await userDecision(ctx, exec, reason)) return {status:'not_approved',issue:number}
+    if (closing && args.user_approved === true && !input) {
+      throw new Error('当前没有主会话本人的直接输入，不能拿其他会话或旧轮次的决定关单。')
+    }
+    const consent = input ? {source:'assistant_interpretation',...input} : undefined
+    const operation = await verify()
+    if (!consent) {
+      const reason = closing ? '仅关闭 ' + repository + ' #' + number + ' · ' + record.subject +
+        ' · QA ' + safeNote(record.github_review.note).slice(0,240) + ' · 证据 ' + record.github.url +
+        '#issuecomment-' + record.github_publication.comment_id + ' · 版本 ' + revision : operation
+      if (!await userDecision(ctx,exec,reason)) return {status:'not_approved',issue:number}
+    }
     if (await verify() !== operation) throw new Error('审批内容已变。')
     const at = new Date().toISOString()
     const save = (r,version) => writeWorkspaceTask(ctx,target,r,{kind:'replaceIfVersion',version},exec)
@@ -1038,15 +1045,15 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       return {status:'authorized_once',issue:number}
     }
     const pub = record.github_publication
-    if (consent && !isDeepStrictEqual(consent,await direct())) throw new Error('用户输入或待办已变化，保留原单。')
+    const sameInput = () => isDeepStrictEqual(input,currentUserInput(exec.agent.session))
+    if (consent && !sameInput()) throw new Error('用户输入或待办已变化，保留原单。')
     pub.decision = consent ?? {source:'host_once'}
     pub.closing = true
     pub.approvedAt = at
     await save(record,stat.version)
     const reserved = await existing(files,number,exec.signal)
     if (!reserved.record.github_publication.closing || reserved.record.revision !== revision) throw new Error('关单记录异常。')
-    if (consent && (caller(exec) !== supervisorSession ||
-        !isDeepStrictEqual(consent,closeConsent(exec.agent.session,record)))) {
+    if (consent && (caller(exec) !== supervisorSession || !sameInput())) {
       delete pub.closing
       delete pub.decision
       delete pub.approvedAt
