@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { CITATION, checkCitations, jsonTool, text, workspaceFiles } from './workspace.mjs'
+import { CITATION, checkCitations, definedFields, jsonTool, text, workspaceFiles } from './workspace.mjs'
 import { readWorkspaceTask, writeWorkspaceTask } from './tasks.mjs'
 
 // Only fixed notifications. No caller-supplied message or destination is relayed.
@@ -77,12 +77,15 @@ export function supervisorDesk(ctx, root, config, issueSummary) {
         for (const key of await recordNames(ctx,files,'runtime/dsh-governance/tasks',exec)) {
           const {record:r} = await readWorkspaceTask(ctx,files,key,exec.signal)
           if (Date.parse(r.updated_at) < since || r.github || !workers.has(r.updated_by)) continue
-          items.push({id:key,at:r.updated_at,role:keyFor(r.updated_by),status:r.stage,
-            scope:r.progress?.slice(0,320),evidence:r.checkpoint?.evidence})
+          items.push(definedFields({id:key,at:r.updated_at,role:keyFor(r.updated_by),status:r.stage,
+            scope:r.progress?.slice(0,320),evidence:r.checkpoint?.evidence}))
         }
         const digest = {total:items.length,items:items.sort((a,b) => b.at.localeCompare(a.at)).slice(0,30)}
         if (issueSummary) {
-          try { digest.issues = (await issueSummary(exec)).items }
+          try {
+            digest.issues = (await issueSummary(exec)).items
+            digest.total += digest.issues.length
+          }
           catch { exec.signal.throwIfAborted(); digest.issues_error = '工单汇总暂不可读，请查原队列。' }
         }
         return digest

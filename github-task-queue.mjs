@@ -7,7 +7,7 @@ import { queuePolicy } from './queue-policy.mjs'
 import { createHash } from 'node:crypto'
 import { githubIssues, GitHubIssueError } from './github-issues.mjs'
 import { readWorkspaceTask, workspaceTaskPath, writeWorkspaceTask } from './tasks.mjs'
-import { jsonTool, text, workspaceFiles } from './workspace.mjs'
+import { definedFields, jsonTool, text, workspaceFiles } from './workspace.mjs'
 
 const READY = /^\/dsh ready (sha256:[a-f0-9]{64})$/u
 const PAUSE = '/dsh pause'
@@ -381,7 +381,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         ...(paired ? { pair_key: pairKey } : {}),
         ...(inbox ? { read_only_inbox: true } : {}),
         ...(approval.job ? { job: approval.job } : {}),
-        approval_comment_id: approval.comment_id, approved_by: approval.actor },
+        ...(approval.comment_id !== undefined ? { approval_comment_id: approval.comment_id } : {}),
+        approved_by: approval.actor },
     }
     if (approval.job) record.next = '用 workspace_issue_queue ' + (approval.job.level === 5 ? 'operate' : 'run_job') +
       '，带 issue 与 revision。L3 先不带 edits 获取源文件，再给精确替换。用返回的新版本和 result.txt 交验。'
@@ -710,6 +711,34 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
           connection: inbox ? 'read_only_inbox' : snapshot.pinned ? (paired ? 'same_account_paired_receipts' : receiptOnly ? 'same_account_accepted_receipt' : 'same_account_read_only_pilot') : snapshot.independentIdentity ? 'independent' : 'same_account_preview_only',
           ready_command: `/dsh ready ${snapshot.plan.revision}` }
       }
+      if (args.action === 'list') {
+        // The daily assistant sees only queue metadata. Other actions still use their original roots.
+        const callerRoot = inbox && id === supervisorSession ? supervisorPreviewRoot : workspaceRoot
+        const files = await workspaceFiles(ctx, workspaceRoot, exec, callerRoot)
+        const { signal } = exec
+        const issues = await client.issues(issueLabel, signal)
+        if (jobs) issues.push(...await client.issues(JOB_LABEL, signal))
+        const items = []
+        for (const issue of issues) {
+          if (issue.pull_request || (pilot && !pinFor(issue.number))) continue
+          let route
+          try { route = planFor(issue).route } catch (error) {
+            if (id === supervisorSession) items.push({ issue: issue.number, title: issue.title,
+              stage: 'invalid_plan', detail: error.message })
+            continue
+          }
+          if (!observers.has(id) && !onRoute(id, route)) continue
+          const record = (await existing(files, issue.number, signal))?.record
+          items.push({ issue: issue.number, title: issue.title, route,
+            stage: record?.stage ?? 'candidate',
+            ...(record ? { revision: record.revision, owner_session: record.assignment.owner_session,
+              task_id: record.task_id } : {}),
+            ...(record?.github_publication?.comment_id && !record.github_publication.pending
+              ? { published_revision: record.github_publication.revision } : {}) })
+        }
+        return { items, can_auto_claim: eligible && policy.maxActive > 0,
+          ...(inbox ? { auto_claim_enabled: policy.maxActive === 1 && policy.workers.length === 1 } : {}) }
+      }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
       const { signal } = exec
       if (args.action === 'review_next') {
@@ -743,29 +772,6 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         if (prior.assignment.owner_session !== id) return { status: 'idle', reason: 'owned_by_peer' }
         if (prior.stage !== 'in_progress') return { status: 'idle', reason: prior.stage }
         return { status: 'resume', task: prior }
-      }
-      if (args.action === 'list') {
-        const issues = await client.issues(issueLabel, signal)
-        if (jobs) issues.push(...await client.issues(JOB_LABEL, signal))
-        const items = []
-        for (const issue of issues) {
-          if (issue.pull_request || (pilot && !pinFor(issue.number))) continue
-          let route
-          try { route = planFor(issue).route } catch (error) {
-            if (id === supervisorSession) items.push({ issue: issue.number, title: issue.title,
-              stage: 'invalid_plan', detail: error.message })
-            continue
-          }
-          if (!observers.has(id) && !onRoute(id, route)) continue
-          const record = (await existing(files, issue.number, signal))?.record
-          items.push({ issue: issue.number, title: issue.title, route,
-            stage: record?.stage ?? 'candidate',
-            ...(record ? { revision: record.revision, owner_session: record.assignment.owner_session,
-              task_id: record.task_id } : {}),
-            ...(record?.github_publication?.comment_id && !record.github_publication.pending
-              ? { published_revision: record.github_publication.revision } : {}) })
-        }
-        return { items, can_auto_claim: eligible && policy.maxActive > 0 }
       }
       const number = args.issue
       if (!Number.isSafeInteger(number) || number < 1) throw new Error('请选择确切的 GitHub Issue 编号。')
@@ -870,10 +876,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       : job?.level === 5 && !job.approvedAt ? 'approve_job'
       : r.github.attention || ['waiting','blocked'].includes(r.stage) ? 'coordinate' : undefined
     if (!action) return
-    return { issue:r.github.issue_number, revision:r.revision, action, title:r.subject, url:r.github.url,
+    return definedFields({ issue:r.github.issue_number, revision:r.revision, action, title:r.subject, url:r.github.url,
       owner:actorName(r.assignment.owner_session), reviewer:r.github_review && actorName(r.github_review.by),
       progress:r.progress, review:r.github_review?.note, attention:r.github.attention, evidence:r.checkpoint?.evidence,
-      comment_id:r.github_publication?.comment_id, job:job?.name }
+      comment_id:r.github_publication?.comment_id, job:job?.name })
   }
 
   async function decision(files, args, exec) {

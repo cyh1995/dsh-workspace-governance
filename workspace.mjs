@@ -111,6 +111,12 @@ export async function checkCitations(workspace, evidence) {
   return citations
 }
 
+// DSH checks the raw return value before render(). Omit absent optional fields
+// when assembling a row, keeping false, zero and explicit null unchanged.
+export function definedFields(row) {
+  return Object.fromEntries(Object.entries(row).filter(([, value]) => value !== undefined))
+}
+
 export function jsonTool({ name, description, properties, required, execute, present }) {
   return {
     name,

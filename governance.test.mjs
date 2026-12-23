@@ -96,7 +96,14 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     delivered.push({ target: exec.arguments.session, message: exec.arguments.message })
     return { isError: false }
   })
-  const run = (name, args, options) => tools.get(name).execute(args, call(name, args, options))
+  const run = async (name, args, options) => {
+    const value = await tools.get(name).execute(args, call(name, args, options))
+    if (['workspace_issue_queue','workspace_request'].includes(name)) {
+      // DSH validates the structured result before render(), including nested properties.
+      assert.deepEqual(value, JSON.parse(JSON.stringify(value)), name + ' ' + args.action + ' must round-trip through JSON')
+    }
+    return value
+  }
   const dispatchTo = (exec, next) => listeners.get('tools/execute')(exec, next)
   return { ctx, listeners, agents, approvalCalls, call, delivered, pre, guard, dispatch, dispatchTo, run, put, files, sections, services }
 }
@@ -2724,15 +2731,22 @@ test('daily supervisor previews GitHub from main without gaining access to the i
   assert.deepEqual(preview, await q.run('preview', 'target'))
   q.addComment(preview.ready_command)
   assert.equal((await q.run('preview', 'source')).approval.state, 'ready')
-  for (const action of ['poll', 'resume', 'accept', 'publish', 'list']) {
+  const list = await q.run('list','source')
+  assert.equal(list.items[0].stage,'candidate')
+  assert.equal(list.can_auto_claim,false)
+  assert.equal(list.auto_claim_enabled,true)
+  await assert.rejects(q.run('list','peer'),/已配置并在线/)
+  for (const action of ['poll', 'resume', 'accept', 'publish']) {
     await assert.rejects(q.run(action, 'source'), /已配置工作区/)
   }
   await assert.rejects(q.run('preview', 'peer'), /已配置并在线/)
   q.agents.get('source').session.cwd = '/elsewhere'
   await assert.rejects(q.run('preview', 'source'), /已配置工作区/)
+  await assert.rejects(q.run('list','source'), /已配置工作区/)
   for (const id of ['qa', 'target']) {
     q.agents.get(id).session.cwd = '/daily'
     await assert.rejects(q.run('preview', id), /已配置工作区/)
+    await assert.rejects(q.run('list',id), /已配置工作区/)
   }
   assert.equal(q.api.posts, 0)
   assert.deepEqual(q.api.closed, [])
@@ -2930,7 +2944,16 @@ for (const level of [1,2,3,4,5]) test('managed L'+level+' requires matching real
   await q.run('publish','qa',{revision:4})
   assert.equal(q.api.posts,2)
   assert.deepEqual(q.api.closed,[])
-  assert.equal((await q.run('decisions','source')).items[0].action,'close')
+  const decisions = await q.run('decisions','source')
+  assert.equal(decisions.items[0].action,'close')
+  assert.equal(Object.hasOwn(decisions.items[0],'attention'), false)
+  q.settings.taskRouting.notifySupervisor=true
+  apply(q.ctx,q.settings)
+  const digest = await q.runTool('workspace_request',{action:'digest'},{from:'source'})
+  assert.deepEqual(digest.issues,decisions.items)
+  assert.equal(digest.total,1)
+  assert.equal((await q.run('list','source')).items[0].published_revision,4)
+  assert.deepEqual(await q.run('decisions','source',{issue:51}),decisions)
   await q.run('close','source',{revision:4})
   assert.deepEqual(q.api.closed,[51])
 })
@@ -2964,4 +2987,15 @@ test('unapproved L5 does not hold the slot and assistant digest includes the dur
   assert.equal(summary.issues[0].action,'approve_job')
   assert.equal(summary.issues[0].issue,51)
   assert.deepEqual(q.runs,[])
+})
+
+
+test('assistant digest can include routine progress with no checkpoint or evidence', async () => {
+  const f = fixture()
+  apply(f.ctx,{...pictureRouting,taskRouting:{...pictureRouting.taskRouting,notifySupervisor:true}})
+  await f.run('workspace_task',{action:'start',subject:'Routine',goal:'Check',stop:'Done',
+    progress:'In progress',next:'Read'},{from:'target'})
+  const digest = await f.run('workspace_request',{action:'digest'})
+  assert.equal(digest.items[0].scope,'In progress')
+  assert.equal(Object.hasOwn(digest.items[0],'evidence'),false)
 })
