@@ -3,12 +3,12 @@ import { workspaceFiles } from './workspace.mjs'
 
 // A pool selects an existing concrete route. It never grants a session a new role.
 export function routingCapacity(ctx, root, targets, pools) {
-  if (!pools || typeof pools !== 'object' || Array.isArray(pools) || !Object.keys(pools).length) {
+  if (pools !== undefined && (!pools || typeof pools !== 'object' || Array.isArray(pools) || !Object.keys(pools).length)) {
     throw new Error('taskRouting.pools 需要至少一组候选角色。')
   }
   const groups = new Map()
   const managed = new Map()
-  for (const [name, routes] of Object.entries(pools)) {
+  for (const [name, routes] of Object.entries(pools ?? {})) {
     if (!/^[a-z][a-z0-9_-]{0,31}$/u.test(name) || targets.has(name) ||
         !Array.isArray(routes) || !routes.length || routes.some(key => !targets.has(key)) ||
         new Set(routes.map(key => targets.get(key))).size !== routes.length) {
@@ -17,7 +17,14 @@ export function routingCapacity(ctx, root, targets, pools) {
     groups.set(name, [...routes])
     for (const key of routes) managed.set(targets.get(key), [])
   }
-  for (const [key, id] of targets) managed.get(id)?.push(key)
+  // A roster query covers the full profile. Placement and resume still use
+  // only configured pools, even if a fixed route has no active work.
+  const registered = new Map()
+  for (const [key, id] of targets) {
+    managed.get(id)?.push(key)
+    if (!registered.has(id)) registered.set(id, [])
+    registered.get(id).push(key)
+  }
 
   // Only placement is serialized. Task execution and independent hosts are not locked.
   let tail = Promise.resolve()
@@ -29,9 +36,12 @@ export function routingCapacity(ctx, root, targets, pools) {
 
   // Only skip inactive records when the host confirms an unchanged file version.
   const inactive = new Map()
-  async function snapshot(files, exec) {
+  async function snapshot(files, exec, { allRoutes = false, receiptOnly } = {}) {
     const { signal } = exec
-    const slots = new Map([...managed].map(([id, routes]) => [id, { routes, active: [] }]))
+    const members = allRoutes ? registered : managed
+    const slots = new Map([...members].map(([id, routes]) => [id, {
+      routes, active: [], pooled: managed.has(id), receipt_only: receiptOnly?.has(id) ?? false,
+    }]))
     const pending = []
     const directory = 'runtime/dsh-governance/tasks'
     for (const path of ['runtime', 'runtime/dsh-governance', directory]) {
@@ -73,7 +83,7 @@ export function routingCapacity(ctx, root, targets, pools) {
           agent.inbox?.nextStep?.length ? 'busy' : agent.status === 'idle' ? 'idle' : 'unknown'
       }
     }
-    return { workers: [...slots.values()], pools: Object.fromEntries(groups), pending }
+    return { scope: 'taskRouting', workers: [...slots.values()], pools: Object.fromEntries(groups), pending }
   }
 
   function candidates(route) {

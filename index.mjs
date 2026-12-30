@@ -154,7 +154,7 @@ export function apply(ctx, {
     taskRouting?.receiptOnlyRoutes?.length && `核查角色 ${taskRouting.receiptOnlyRoutes.join('、')} 仅使用 read、workspace_session_identity 和本人固定单的 workspace_task read、claim、bind、update、notify。禁止代做实施、自由发信、终端、下载和自领。主管只派符合权限的核查任务。`,
     routing?.poolNames && `派单池：${routing.poolNames.join('、')}。主管先 workspace_task capacity 核对实际会话与 pending。按能力池派独立工作，同轮先填空位再等待。固定生产和验收不改派。deferred 不发送、不另建；回执或恢复后先读原单，空位出现时沿原 pending_route 用 assign 续派。单卡、相同文件与真实前置依赖仍需串行。`,
     routing?.notify && '交验、阻塞、等待自动通知主管。仅缺通知或 pending 且主管在线时，由原执行人按当前版本 notify。queued、attempted、unknown 不重投。主管收件 read 原单推进，回执不授权。',
-    routing && `固定派单角色：${routing.keys.join('、')}。仅派需分工的已授权工作。新单 start 带 route，旧单查原人或 assign。按回执原样排队投递一次，目标 read 完整原单再用最新 revision 做 claim。离线保留待办，归属不明才问用户。其他消息仍需授权。`,
+    routing && `固定派单角色：${routing.keys.join('、')}。缺人先查 workspace_task capacity，按已登记权限分工。缺独立验收或发布只暂缓该步，原执行者先交付自测和证据。仅派需分工的已授权工作。新单 start 带 route，旧单查原人或 assign。按回执原样排队投递一次，目标 read 完整原单再用最新 revision 做 claim。离线保留待办，归属不明才问用户。其他消息仍需授权。`,
     queue && "验收会话用 review_next 获取待验单。对照原卡和证据后带当前 revision 和备注 accept 或 return。schedule_plan 只生成参数，不代表已经启用。",
     githubQueue?.localDrill && '本实例仅供本地模拟。所有卡、标签和写回都在内存中。不得对外报告为真实 GitHub 操作。禁止自行创建定时。',
     queue && '只有 autoClaimWorkers 名单内的执行者可主动领 GitHub 单。其他会话按固定派单执行。idle 立即静默结束，不重试、不群发、不改用 claim 或另建任务。',
@@ -184,7 +184,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.6.5', mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.6.6', mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],

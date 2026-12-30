@@ -40,7 +40,8 @@ export function taskRouting(ctx, workspaceRoot, config) {
     throw new Error('workerOnlyTools 必须是工具确切名称，并保留任务登记和固定派单。')
   }
   const targets = new Map(entries)
-  const capacity = config.pools === undefined ? undefined : routingCapacity(ctx, workspaceRoot, targets, config.pools)
+  const roster = routingCapacity(ctx, workspaceRoot, targets, config.pools)
+  const capacity = config.pools === undefined ? undefined : roster
   const { receiptOnlyRoutes = [] } = config
   if (!Array.isArray(receiptOnlyRoutes) || receiptOnlyRoutes.some(key => !targets.has(key)) ||
       new Set(receiptOnlyRoutes).size !== receiptOnlyRoutes.length) {
@@ -142,14 +143,14 @@ export function taskRouting(ctx, workspaceRoot, config) {
     keys: [...targets.keys(), ...(capacity?.names ?? [])],
     poolNames: capacity?.names,
     resume: capacity?.resume,
-    capacity: capacity && ((files, exec) => {
+    capacity(files, exec) {
       checkSupervisor(exec.agent)
-      return capacity.serial(() => capacity.snapshot(files, exec))
-    }),
+      return roster.serial(() => roster.snapshot(files, exec, { allRoutes: true, receiptOnly: restricted }))
+    },
     async place(args, prior, files, exec, persist) {
       const { route } = args
       checkSupervisor(exec.agent)
-      if (!targets.has(route) && !capacity?.candidates(route)) throw new Error('该角色没有配置接单会话。分工不明确时才请用户选执行人。')
+      if (!targets.has(route) && !capacity?.candidates(route)) throw new Error('该角色没有配置固定路由。查 capacity 核对实际会话和权限，保留待办，继续独立步骤。')
       if (prior.stage !== 'in_progress' && !prior.assignment) throw new Error('待分配任务需处在 in_progress。')
       if (prior.pending_route && prior.pending_route !== route) throw new Error('待派任务须沿用原路线。')
       if (prior.assignment) {

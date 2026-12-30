@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.5
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.6
 ```
 
-`v0.6.5` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.6.6` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -93,7 +93,9 @@ taskRouting:
     offline: [audit_a, audit_b]
 ```
 
-1. 主管调用 `workspace_task {"action":"capacity"}`。按实际会话列出池成员、占用它的任务和版本、待派任务。归档、不在线、工作区不符、状态未知、宿主正在运行或收件箱有输入的会话都不会获选。旧任务仍在执行时先查原单，不按超时强行释放。
+从 v0.6.6 起，`capacity` 显示当前工作区 taskRouting 登记的所有固定会话，包括池外会话和仅有固定路由的配置。旧版只显示池成员。多个角色指向同一会话时只列一行。按 `pooled` 看是否参加池调度，按 `receipt_only` 看是否受只读回执限制。两者都不能证明拥有终端、发布或独立验收权限。GitHub 队列的 Reviewer 另按该队列的配置核对。
+
+1. 主管调用 `workspace_task {"action":"capacity"}` 核对登记角色、占用任务和待派任务。缺少专职验收或发布人员时，先完成可独立交付的工作和自测，单列尚未复核或发布的步骤。仅在既有授权内派工。归档、不在线、工作区不符、状态未知、宿主正在运行或收件箱有输入的会话都不会获选。旧任务仍在执行时先查原单，不按超时强行释放。
 2. 对两项独立的离线检查分别调用 `start`，都传 `route: "offline"`。插件按配置顺序选首个空闲会话，将实际角色写到 `assignment.route`，保留 `requested_route`。主管仍按返回的 `dispatch` 走首次投递。先派完可并行的工作，再等回执。
 3. 已分配未投递、已尝试投递和已领未交付的 `in_progress` 都占位。同一会话的其他角色名也受限。直接指定某个成员只选它本人。全忙时返回 `dispatch_status: "deferred"` 和原任务 ID，不生成消息。主管收到交付或恢复后再查 `capacity`，按 `pending` 中的原 ID 读取最新版本，用 `assign` 和原 `pending_route` 补位，不要再次 `start`。选择和落盘在单实例内串行，各任务可并行执行。
 4. 同一人手上的任务转到等待、阻塞、交接或待验后，确认会话空闲即可再接单。原任务要恢复时先检查当前占用。主管回执可沿用下节的通知配置。插件不会自行发送待派单、启动定时任务、创建会话或更换已分配任务的负责人。

@@ -3471,3 +3471,39 @@ for (const mode of ['due','paused','longer','disposed','different-session']) {
     assert.deepEqual(q.api.closed,[])
   })
 }
+
+test('capacity includes fixed routes outside pools without making them pool candidates', async () => {
+  const f = pooled(undefined, { routes:{ audit:'target', alias:'target', build:'peer', review:'missing' },
+    pools:{ checks:['audit'] }, receiptOnlyRoutes:['audit'] })
+  const state = await f.capacity()
+  assert.equal(state.scope,'taskRouting')
+  assert.equal(state.workers.length,3)
+  const slot = key => state.workers.find(w => w.routes.includes(key))
+  assert.equal(slot('audit'),slot('alias'))
+  assert.equal(slot('alias').receipt_only,true)
+  assert.equal(slot('audit').pooled,true)
+  assert.equal(slot('build').pooled,false)
+  assert.equal(slot('build').state,'idle')
+  assert.equal(slot('review').state,'offline')
+  assert.equal(slot('publish'),undefined)
+  f.agents.get('target').status = 'running'
+  assert.equal((await f.start('checks')).dispatch_status,'deferred')
+  const fixed = await f.start('build')
+  assert.equal(fixed.dispatch.session,'peer')
+  const active = (await f.capacity()).workers.find(w => w.routes.includes('build'))
+  assert.equal(active.state,'occupied')
+  assert.equal(active.active[0].task_id,fixed.task_id)
+  assert.equal(f.delivered.length,0)
+})
+
+test('a fixed-only profile has a supervisor roster, without enabling pooled dispatch', async () => {
+  const f = pooled(undefined, { pools:undefined, routes:{ author:'target', review:'peer', wrong:'other' } })
+  const roster = await f.capacity()
+  assert.deepEqual(roster.pools,{})
+  assert.ok(roster.workers.every(w => !w.pooled && !w.receipt_only))
+  assert.equal(roster.workers.find(w => w.routes.includes('wrong')).state,'wrong_workspace')
+  await assert.rejects(f.run('workspace_task',{action:'capacity'},{from:'peer'}), /Supervisor/)
+  assert.equal((await f.start('author')).dispatch.session,'target')
+  assert.equal((await f.start('review')).dispatch.session,'peer')
+  assert.equal(f.delivered.length,0)
+})
