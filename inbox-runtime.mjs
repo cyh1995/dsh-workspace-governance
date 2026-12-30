@@ -15,7 +15,19 @@ function pending(agent) {
   return agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length
 }
 
-export function inboxRuntime(ctx, { worker, reviewer, wake, state, policy, lastPoll }) {
+// Only the assigned inbox reviewer can finish either stage. An uncertain
+// publication requires reconciliation, never another automatic reminder.
+export function reviewStage(r, worker, reviewer) {
+  if (!r.github?.read_only_inbox || r.github.intake_retired || r.assignment?.owner_session !== worker) return
+  if (r.stage === 'ready_for_review') return 'ready_for_review'
+  if (r.stage !== 'accepted' || !r.github_review?.accepted || r.github_review.by !== reviewer ||
+      r.updated_by !== reviewer || r.github_review.reviewed_revision !== r.revision - 1) return
+  const pub = r.github_publication
+  if (pub?.assessed || pub?.recommended || pub?.closed) return
+  return pub ? 'check_publication' : 'awaiting_publish'
+}
+
+export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, policy, lastPoll }) {
   const roles = new Map([[worker, 'worker'], [reviewer, 'qa']])
   const attached = new Map()
   const turns = new WeakMap()
@@ -28,7 +40,7 @@ export function inboxRuntime(ctx, { worker, reviewer, wake, state, policy, lastP
   const role = session => roles.get(session?.id)
   function attach(agent) {
     const id = agent?.session?.id
-    if (!roles.has(id) || attached.has(agent)) return
+    if (lifetime.signal.aborted || !roles.has(id) || attached.has(agent)) return
     let release
     try {
       const tools = agent.ctx?.get?.('tools')
@@ -40,6 +52,8 @@ export function inboxRuntime(ctx, { worker, reviewer, wake, state, policy, lastP
       }
     } catch { /* Unsupported hosts keep the execution guard. */ }
     attached.set(agent, release)
+    // Finish host registration first. Never hold session creation on I/O.
+    if (wake && id === reviewer) setImmediate(() => { void recover(agent) })
   }
   function detach(agent) {
     const release = attached.get(agent)
@@ -99,27 +113,39 @@ export function inboxRuntime(ctx, { worker, reviewer, wake, state, policy, lastP
   async function check(agent, signal) {
     return state(agent, AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(3000)]))
   }
-  const ready = r => r.github?.read_only_inbox && r.stage === 'ready_for_review' &&
-    r.assignment?.owner_session === worker
+  function needsReview(record) {
+    if (record.github?.repository !== repository) return false
+    const stage = reviewStage(record, worker, reviewer)
+    return stage === 'ready_for_review' || stage === 'awaiting_publish'
+  }
+  const keyOf = record => record.task_id + '/' + record.revision
+  const available = qa => enabled(qa) && attached.has(qa) && qa.status !== 'running' && qa.followup
 
-  // This is a hint after a successful durable update, never an assignment or
-  // permission. No model-supplied payload, repository content or recipient.
-  async function submitted(record, exec) {
-    if (!wake || !ready(record) || exec.agent !== live(worker)) return
-    const key = record.task_id + '/' + record.revision
-    if (key === handoff) return
+  // One local hint per attempted revision. A failed or ambiguous followup
+  // is never retried. Being offline before delivery is not an attempt.
+  async function wakeReview(qa, signal, submission) {
+    if (!available(qa)) return
+    const { records, active } = await check(qa, signal)
+    if (active.length !== 1 || records.length !== 1 || !needsReview(records[0])) return
+    const key = keyOf(records[0])
+    if (handoff === key || !available(qa) || signal.aborted ||
+        (submission && (submission.key !== key || submission.agent !== live(worker)))) return
     handoff = key
+    last.review_wake = 'unknown'
+    await qa.followup(message(QA))
+    if (handoff === key) last.review_wake = 'queued'
+  }
+  async function recover(qa) {
+    try { await wakeReview(qa, lifetime.signal) }
+    catch { /* Existing schedules remain the fallback. */ }
+  }
+  async function submitted(record, exec) {
+    if (!wake || record.stage !== 'ready_for_review' || !needsReview(record) || exec.agent !== live(worker)) return
+    const key = keyOf(record)
+    if (key === handoff) return
     last.review_wake = 'fallback'
-    try {
-      const qa = live(reviewer)
-      if (!enabled(qa) || qa.status === 'running' || !qa.followup) return
-      const { records } = await check(qa, exec.signal)
-      if (handoff !== key || !records.some(r => ready(r) && r.task_id === record.task_id && r.revision === record.revision) ||
-          !enabled(qa) || qa.status === 'running' || exec.signal.aborted || exec.agent !== live(worker)) return
-      last.review_wake = 'unknown'
-      await qa.followup(message(QA))
-      last.review_wake = 'queued'
-    } catch { /* A committed handoff must never become a failed tool call. */ }
+    try { await wakeReview(live(reviewer), exec.signal, { key, agent:exec.agent }) }
+    catch { /* A committed handoff must never become a failed tool call. */ }
   }
 
   // One timer only after an actual cooldown result. A new poll supersedes
@@ -200,7 +226,7 @@ export function inboxRuntime(ctx, { worker, reviewer, wake, state, policy, lastP
     try {
       if (row?.retry || !safe()) return
       const {records} = await check(agent, signal)
-      if (!records.some(ready) || !safe() || row.retry) return
+      if (!records.some(needsReview) || !safe() || row.retry) return
       row.retry = true
       agent.steer(message(QA))
     } catch { if (row) row.recovery_failed = true }

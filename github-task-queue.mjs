@@ -1,4 +1,4 @@
-import { compressionTool, inboxRuntime } from './inbox-runtime.mjs'
+import { compressionTool, inboxRuntime, reviewStage } from './inbox-runtime.mjs'
 import { currentUserInput } from './issue-consent.mjs'
 import { notifyRole, recordNames, userDecision } from './supervisor-desk.mjs'
 import { managedJobs, JOB_LABEL } from './managed-jobs.mjs'
@@ -750,7 +750,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
   }
   const worker = [...workers][0]
   const runtime = inbox && config.inboxWorkspaceRoot ? inboxRuntime(ctx, {
-    worker, reviewer: reviewerSession, wake: config.inboxWake === true,
+    worker, repository, reviewer: reviewerSession, wake: config.inboxWake === true,
     policy: readPolicy, lastPoll: () => recentPolls.get(worker),
     async state(agent, signal) {
       const exec = { agent, signal }
@@ -1008,14 +1008,23 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
 
   async function decision(files, args, exec) {
     if (args.action === 'decisions') {
-      const items = []
+      const items = [], handoffs = []
       for (const key of await recordNames(ctx,files,'runtime/dsh-governance/tasks',exec)) {
         const {record} = await readWorkspaceTask(ctx,files,key,exec.signal)
+        const stage = inbox && record.github?.repository === repository && reviewStage(record,worker,reviewerSession)
+        if (stage && (!args.issue || args.issue === record.github.issue_number)) {
+          const qa = ctx.get('agents')?.get(reviewerSession)
+          const availability = ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(reviewerSession)
+            ? 'archived' : !qa ? 'offline' : qa.status === 'running' ? 'running' : 'loaded'
+          handoffs.push({ issue:record.github.issue_number, revision:record.revision, stage,
+            reviewer:actorName(reviewerSession), availability,
+            next:stage === 'check_publication' ? 'check_original_publication' : 'review_next' })
+        }
         const item = pending(record)
         if (item?.action === 'follow_up' && !args.issue && Date.parse(record.updated_at) < (args.since ?? Date.now()-86400000)) continue
         if (item && (!args.issue || args.issue === item.issue)) items.push(item)
       }
-      return {items}
+      return handoffs.length ? {items, handoffs} : {items}
     }
     const {issue:number,revision,action} = args
     if (!Number.isSafeInteger(number) || number < 1) throw new Error('需要确切工单。')
@@ -1098,7 +1107,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (caller(exec) !== supervisorSession) throw new Error('仅助理可汇总。')
     const files = await workspaceFiles(ctx,workspaceRoot,exec,supervisorPreviewRoot)
     const summary = await decision(files,{action:'decisions',since},exec)
-    if (runtime || Object.keys(activity).length) summary.queue = { ...activity, ...(runtime ? { inbox_runtime: runtime.summary() } : {}) }
+    if (runtime || summary.handoffs || Object.keys(activity).length) summary.queue = {
+      ...activity, ...(runtime ? { inbox_runtime: runtime.summary() } : {}),
+      ...(summary.handoffs ? { handoffs:summary.handoffs } : {}),
+    }
     return summary
   }
   return { tool, runtime, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }

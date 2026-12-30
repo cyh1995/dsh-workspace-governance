@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.6
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.7
 ```
 
-`v0.6.6` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.6.7` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -324,6 +324,8 @@ readOnlyPilot:
 - 升级后，专用会话在模型请求前只保留已可用的四个继承工具 `read`、`workspace_task`、`workspace_issue_queue`、`workspace_session_identity`。旧宿主无法按名单过滤时尝试只隐藏压缩工具。实际执行仍由原来的目录、角色、版本和授权规则检查。插件不会重写历史、关闭全局压缩或恢复原生压缩。长期使用需观察两个会话的上下文余量。
 - 如需及时接单，在原 `githubQueue` 配置下添加 **`inboxWake: true`**，缺省关闭。不要把此字段放进 `policyFile`。开启后只向原固定会话投递内置提示，目标和正文都不能由工单或模型填写。无需让助理在线，无需另建宿主计划。
 - Worker 成功保存待验版本后，插件复读名额与版本，向空闲的固定 Reviewer 提醒一次。同一实例按任务与版本去重。Reviewer 仍须用 `review_next` 独立复核，`accept` 或 `return` 写 1–800 字符的备注。通过后按原单版本发布一次，关单仍须用户同意。
+- 从 v0.6.7 起，固定验收会话重新载入或插件加载时，已开启提醒的队列会核对唯一在途单。待验收或已通过但尚未开始写回时，仅提醒空闲的原验收会话执行 `review_next`。同一插件实例内同一版本已尝试投递就不重投。跨实例仍要核查原单。插件不会代验、代写评论或新建会话。
+- 助理查 `workspace_issue_queue decisions` 的 `handoffs` 或 `digest.queue.handoffs` 即可看到单号、版本、验收人和会话状态。`loaded` 仅表示宿主载入了该会话。`ready_for_review` 和 `awaiting_publish` 都由原验收会话负责，后者只写回工单结果，无需另设发布者。`check_publication` 表示须先核对原评论，禁止盲目重发。这些工作不要求用户批准，关单另行处理。唯一名额被占时，独立的日常任务照常推进。
 - 定时或插件提醒唤醒 QA 后，若没有检查待审单、没有其它业务调用且没有用户介入，在正常收尾前仅补提醒一次。仅在本地确有待审版本时生效。已调用、已取消、另有输入时不补。冷却中的 Worker 只在一次真实的 `cooldown` 回执后安排单次提醒，到期先复查名额、实时策略和轮询间隔。排队中、忙碌、离线、归档、工作区异常或未确定投递时留给原定时计划。
 - 助理可查 `workspace_issue_queue policy` 的 `inbox_runtime`。两角色均为 `hidden` 时，当前工具列表没有压缩工具且符合专用名单。`compression_hidden` 表示还有其它工具。`still_visible` 表示仍能看到压缩工具，可能存在会话内单独注册。`program_surface` 表示工具被程序入口包装。另有 `offline`、`unsupported`、`unconfirmed`。工具列表只能证明宿主状态，外部代理可能另行注入提醒。用实际下一轮工具记录确认。
 - `review_wake=queued` 只说明提醒已进宿主。看最近六轮 `turns` 的 `checks`、`first_check_ms`、`compression_calls`、`retry`、`missed` 和 `elapsed_ms` 确认实际行动。时间从领到输入算起。此摘要不存输入、工具参数或模型输出，热更新后清空。助理的 `digest.queue.inbox_runtime` 仅带短状态，`qa_missed` 为真时检查最近一轮。

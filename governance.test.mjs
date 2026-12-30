@@ -3507,3 +3507,89 @@ test('a fixed-only profile has a supervisor roster, without enabling pooled disp
   assert.equal((await f.start('review')).dispatch.session,'peer')
   assert.equal(f.delivered.length,0)
 })
+
+async function reconnect(q) {
+  q.fire('agent/created',{agent:q.qa})
+  await new Promise(resolve => setImmediate(resolve))
+}
+
+test('an offline inbox reviewer is visible to the assistant and resumes the same handoff once', async t => {
+  const q = await fastInbox(t)
+  const {task} = await q.poll()
+  q.agents.delete('qa')
+  q.fire('agent/disposed',{agent:q.qa})
+  await q.submit(task)
+  const waiting = await q.run('decisions','source')
+  assert.deepEqual(waiting.items,[])
+  assert.equal(waiting.handoffs[0].issue,51)
+  assert.equal(waiting.handoffs[0].stage,'ready_for_review')
+  assert.equal(waiting.handoffs[0].availability,'offline')
+  assert.equal(waiting.handoffs[0].next,'review_next')
+  assert.equal(q.reviews.length,0)
+  assert.equal((await q.poll()).reason,'ready_for_review')
+  q.agents.set('qa',q.qa)
+  await reconnect(q)
+  await reconnect(q)
+  assert.equal(q.reviews.length,1)
+  assert.equal(q.api.posts,1)
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  await q.run('accept','qa',{revision:2,note:'Read proof'})
+  const accepted = await q.run('decisions','source')
+  assert.equal(accepted.handoffs[0].stage,'awaiting_publish')
+  assert.equal(accepted.handoffs[0].reviewer,waiting.handoffs[0].reviewer)
+  q.fire('agent/disposed',{agent:q.qa})
+  await reconnect(q)
+  assert.equal(q.reviews.length,2)
+  assert.equal((await q.run('review_next','qa')).status,'awaiting_publish')
+  assert.equal(q.api.posts,1)
+  await q.run('publish','qa',{revision:3})
+  assert.equal((await q.run('decisions','source')).handoffs,undefined)
+  assert.equal((await q.poll()).reason,'no_ready_card')
+  assert.equal(q.api.posts,2)
+  assert.deepEqual(q.api.closed,[])
+})
+
+for (const mode of ['paused','disabled','unknown','wrong_workspace','archived','busy','disposed']) {
+  test('reviewer reconnect cannot retry or bypass a stopped handoff · ' + mode, async t => {
+    const q = await fastInbox(t,mode!=='disabled')
+    const {task} = await q.poll()
+    if (mode==='unknown') q.qa.followup = () => { throw new Error('unknown') }
+    else q.agents.delete('qa')
+    await q.submit(task)
+    q.fire('agent/disposed',{agent:q.qa})
+    if (mode==='paused') q.save({workers:[]})
+    if (mode==='wrong_workspace') q.qa.session.cwd='/daily'
+    if (mode==='archived') q.services.workspaceRegistry={archivedSessionIds:['qa']}
+    if (mode==='busy') q.qa.status='running'
+    if (mode==='disposed') q.dispose()
+    q.agents.set('qa',q.qa)
+    q.qa.followup = input => q.reviews.push(input)
+    await reconnect(q)
+    assert.equal(q.reviews.length,0)
+    assert.equal(q.api.posts,1)
+  })
+}
+
+test('assistant digest distinguishes an uncertain receipt and reconnect never duplicates a comment', async t => {
+  const q = await fastInbox(t)
+  const {task} = await q.poll()
+  await q.submit(task)
+  await q.run('accept','qa',{revision:2,note:'Checked'})
+  q.api.lost='after'
+  await assert.rejects(q.run('publish','qa',{revision:3}),/lost after/)
+  q.api.lost=''
+  q.fire('agent/disposed',{agent:q.qa})
+  await reconnect(q)
+  assert.equal(q.reviews.length,1)
+  assert.equal(q.api.posts,2)
+  q.settings.taskRouting.notifySupervisor=true
+  apply(q.ctx,q.settings)
+  const digest = await q.runTool('workspace_request',{action:'digest'},{from:'source'})
+  assert.deepEqual(digest.issues,[])
+  assert.equal(digest.total,1)
+  assert.equal(digest.queue.handoffs[0].next,'check_original_publication')
+  assert.equal(digest.queue.handoffs[0].stage,'check_publication')
+  assert.equal((await q.run('publish','qa',{revision:3})).status,'pending_user')
+  assert.equal(q.api.posts,2)
+  assert.deepEqual(q.api.closed,[])
+})
