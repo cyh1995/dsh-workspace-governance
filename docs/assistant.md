@@ -53,3 +53,21 @@ v0.6.3 在原有受管队列上提供可选的普通 Issue 初查。日常的两
 - 仅限现有 review 或 cpu 任务。review 回执须列出材料相对路径和 SHA-256，cpu 须提供同目录 source.txt。命令、文件和依据由本地登记的执行器决定。交验至少引用本次 result.txt 和对应源码或材料。独立 QA 核对版本和实际结论后发布。不会据此建议关闭原单。
 - 助理用 digest 查看最近 24 小时的 follow_up，说明实际发现、证据和后续工作。可用 decisions 指定原单查看旧记录。完整分析保留在本地，GitHub 只写固定回执和证据指纹。同一原单不自动重复初查。后续修复可另按原流程派发。
 - policy 的 last_poll、last_review 和 digest.queue 记录本插件实例最近的实际查询，重载时清空。cooldown 的 next_eligible 是最早可领取时间，实际触发看宿主计划。无记录不能推断定时器是否运行。核查中原单或授权改变会停止旧核查，保留记录。断网不释放在途名额。将 intake.enabled 设为 false 即可停用普通单初查。
+
+## 已讨论的旧工单
+
+从 v0.6.8 起，受管队列可以复核几张指定的旧单。默认不开启。先检查明确任务，再看符合条件的新单，最后才按本地名单顺序查询旧单。旧单按编号直接读取，不受最近 100 条的限制。复用同一个 Worker、冷却时间和独立验收会话。历史讨论不作为命令或执行授权。
+
+维护人在受保护的受管任务策略文件中增加顶层 `backlog`，含 `enabled: true` 和 `items` 数组，最多八张，编号不重复。每项包含下表中的字段。
+
+| 字段 | 取值 |
+| --- | --- |
+| `issue`、`job` | 小于 `intake.fromIssue` 的正整数编号，已启用的初查规则中类型为 `review` 的任务名 |
+| `source`、`question` | 该任务材料中的指定文件名，例如 `module.txt`，以及最多 480 个 UTF-16 单元的复核问题 |
+| `recipeDigest` | 该只读任务的 `digest`，换材料后重新核对 |
+| `version` | `sha256:` 加上对 `[repository, number, title, body]` 的摘要 |
+| `comments`、`history` | 原评论数（上限 400）和对所有原评论按 GitHub API 原顺序映射成的 `[[id, user.id, created_at, updated_at, body], …]` 的摘要 |
+
+摘要使用原始 REST 字段、JavaScript 的 `JSON.stringify`、UTF-8 和 SHA-256 小写十六进制。维护人先读完原卡和历史，再用本地工具生成名单，避免手抄摘要。可信作者、标签、未指派、未锁定和正文大小等限制仍生效。已出现领取或发布记录的工单不接管。
+
+用 `policy` 检查 `managed.backlog`，用 `list` 查看 `backlog: true` 的实际候选。原单或历史变化时跳过对应项，其他单继续。领取后只允许本任务自身的领取和验收回执。交验引用本次 result.txt 和指定材料。通过后原单保持开放。要暂停旧单，只需将 `backlog.enabled` 设为 false，无需改计划或停用新单。修改在途工单的名单或材料会导致该次初查失效，建议空闲时更新。

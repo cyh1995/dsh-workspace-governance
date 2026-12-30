@@ -1,4 +1,5 @@
-import { assessmentSources, intakeJob, intakeRules } from './issue-intake.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { assessmentSources, backlogItems, intakeJob, intakeRules } from './issue-intake.mjs'
 // Opt-in jobs reuse the inbox's ownership, optimistic versions, QA and publication.
 // Neither a label nor prose supplies a command, a path or a grant.
 import { createHash } from 'node:crypto'
@@ -40,12 +41,15 @@ export function managedJobs(ctx, root, inboxRoot, config) {
   }
   function intake(issue) {
     const {p} = policy()
-    return intakeJob(p, issue, config.approverIds)
+    return { name:intakeJob(p, issue, config.approverIds), pin:backlogItems(p).find(r => r.issue === issue.number) }
   }
   function shortlist() {
     const {p} = policy()
     if (!intakeRules(p).length) return
-    return issue => intakeJob(p, issue, config.approverIds)
+    return issue => issue.number >= p.intake.fromIssue && intakeJob(p, issue, config.approverIds)
+  }
+  function backlog() {
+    return backlogItems(policy().p)
   }
   function resolve(issue, revision) {
     const ordinary = !issue.labels.some(l => l.name === JOB_LABEL)
@@ -60,19 +64,22 @@ export function managedJobs(ctx, root, inboxRoot, config) {
         (recipe.version != null && recipe.version !== revision)) return
     if (level >= 4 && (recipe.issue !== issue.number || recipe.version !== revision ||
         !(Date.parse(recipe.expires) > Date.now()))) return
-    const binding = sha(JSON.stringify([p.runner, p.worker, p.root, p.inbox, name, recipe, ...(ordinary ? [p.intake] : [])]))
-    return { name, level, binding, hash, runner: p.runner, ordinary }
+    const pin = ordinary && backlogItems(p).find(r => r.issue === issue.number)
+    const binding = sha(JSON.stringify([p.runner, p.worker, p.root, p.inbox, name, recipe,
+      ...(ordinary ? [p.intake] : []), ...(pin ? [pin] : [])]))
+    return { name, level, binding, hash, runner: p.runner, ordinary, pin }
   }
   function authorize(issue, plan, approval) {
     const job = resolve(issue, plan.revision)
     // An explicit pause, edited approval or stale version takes precedence over class grants.
-    if (!job || !['awaiting_approval','ready'].includes(approval.state)) return { state: 'job_not_authorized' }
+    if (!job || (job.ordinary && (job.name !== plan.assessment || !isDeepStrictEqual(job.pin,plan.backlog))) ||
+        !['awaiting_approval','ready'].includes(approval.state)) return { state: 'job_not_authorized' }
     const { name, level, binding } = job
-    return { ...approval, state: 'ready', actor: 'policy:' + name, job: { name, level, binding, ...(job.ordinary ? { assessment:true } : {}) } }
+    return { ...approval, state: 'ready', actor: 'policy:' + name, job: { name, level, binding, ...(job.ordinary ? { assessment:true } : {}), ...(job.pin ? { source:job.pin.source } : {}) } }
   }
   function status() {
     const { p } = policy()
-    return { enabled: p.enabled === true, intake: intakeRules(p).map(r => r.job), jobs: Object.keys(p.jobs).filter(k =>
+    return { enabled: p.enabled === true, backlog:backlogItems(p).map(r=>r.issue), intake: intakeRules(p).map(r => r.job), jobs: Object.keys(p.jobs).filter(k =>
       namePattern.test(k) && p.jobs[k]?.enabled === true && Object.hasOwn(levels, p.jobs[k].kind)) }
   }
   async function run(found, snapshot, args, exec, files, recheck) {
@@ -141,5 +148,5 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     return 'L5 #' + issue.number + ' · ' + job.name + ' · ' + recipe.operation + ' · ' + recipe.target +
       ' · ' + recipe.summary + ' · SHA256 ' + recipe.sha256 + ' · ' + revision
   }
-  return { authorize, status, run, describe, intake, shortlist }
+  return { authorize, status, run, describe, intake, shortlist, backlog }
 }

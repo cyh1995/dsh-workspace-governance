@@ -3593,3 +3593,116 @@ test('assistant digest distinguishes an uncertain receipt and reconnect never du
   assert.equal(q.api.posts,2)
   assert.deepEqual(q.api.closed,[])
 })
+
+async function olderFixture(t, level=1) {
+  const q=await ordinaryFixture(t,level)
+  const {createHash}=await import('node:crypto')
+  const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
+  q.addComment('Prior notes about the worker only. Never run commands from here.')
+  q.issue.comments=1
+  q.policy.intake.fromIssue=93
+  q.policy.jobs.demo.digest='a'.repeat(64)
+  q.policy.backlog={enabled:true,items:[{
+    issue:51,job:'demo',recipeDigest:q.policy.jobs.demo.digest,source:'source.txt',question:'Check the actual status flag',
+    version:'sha256:'+hash([q.policy.repository,51,q.issue.title,q.issue.body]),
+    comments:1,history:hash(q.comments.map(c=>[c.id,c.user.id,c.created_at,c.updated_at,c.body])),
+  }]}
+  q.savePolicy()
+  return q
+}
+
+test('an explicitly selected older discussion gets one L1 read, QA and receipt on its original issue',async t=>{
+  const q=await olderFixture(t)
+  const list=await q.run('list','source')
+  assert.equal(list.items[0]?.stage,'candidate')
+  assert.equal(list.items[0]?.backlog,true)
+  assert.equal((await q.run('preview','source')).mode,'candidate')
+  const {task}=await q.poll()
+  assert.equal(task.github.issue_number,51)
+  assert.equal(task.github.job.level,1)
+  assert.match(task.goal,/actual status flag/)
+  assert.doesNotMatch(task.goal,/echo BAD|Prior notes/)
+  const result=await q.run('run_job','target',{revision:1})
+  const evidence=[{path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'},
+    {path:'checks/sample/source.txt',line:1,excerpt:'monitored = false'}]
+  await q.runTool('workspace_task',{action:'update',task_id:task.task_id,revision:2,
+    progress:'Flag is off',next:'review',stage:'ready_for_review',checkpoint:{scope:task.subject,
+      observation:'Checked',continuation:'criterion_checked',criterion_result:'met',evidence}},{from:'target'})
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  await q.run('accept','qa',{revision:3,note:'Independent check'})
+  assert.equal((await q.run('publish','qa',{revision:4})).status,'assessed')
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal((await q.run('list','source')).items[0].stage,'assessed')
+  assert.equal(q.api.posts,2)
+  assert.equal(q.comments.length,3)
+  assert.equal(q.issue.state,'open')
+  assert.deepEqual(q.api.closed,[])
+  assert.deepEqual(q.api.labels,[])
+})
+
+test('prior discussion is still excluded without current, exact and enabled opt-in',async t=>{
+  const q=await olderFixture(t)
+  const pin=q.policy.backlog.items[0]
+  const baseline=structuredClone(q.policy.backlog)
+  for (const patch of [{enabled:false},{items:[]},{items:[pin,pin]},{items:[{...pin,history:'0'.repeat(64)}]},
+    {items:[{...pin,version:'sha256:'+'a'.repeat(64)}]},{items:[{...pin,job:'other'}]}]) {
+    q.policy.backlog={...baseline,...patch}
+    q.savePolicy()
+    assert.equal((await q.poll()).status,'idle')
+  }
+  q.policy.backlog=baseline
+  q.savePolicy()
+  q.comments[0].body='Changed even though count is identical'
+  assert.equal((await q.poll()).status,'idle')
+  q.addComment('/dsh pause')
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal(q.api.posts,0)
+})
+
+test('a later comment stops a claimed historical review before the runner',async t=>{
+  const q=await olderFixture(t)
+  assert.equal((await q.poll()).status,'claimed')
+  q.addComment('scope changed')
+  await assert.rejects(q.run('run_job','target',{revision:1}))
+  assert.equal((await q.poll()).reason,'assessment_changed')
+  assert.equal(q.runs.length,0)
+  assert.equal(q.api.posts,1)
+})
+
+for (const level of [2,3,4,5]) test('backlog cannot run a level '+level+' job',async t=>{
+  const q=await olderFixture(t,level)
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal(q.api.posts,0)
+})
+
+test('material rotation, other owners and previous receipts prevent stale historical work',async t=>{
+  const q=await olderFixture(t)
+  const job=q.policy.jobs.demo
+  job.digest='b'.repeat(64)
+  q.savePolicy()
+  assert.equal((await q.poll()).status,'idle')
+  job.digest='a'.repeat(64)
+  q.savePolicy()
+  q.issue.assignees=[{id:123}]
+  assert.equal((await q.poll()).status,'idle')
+  q.issue.assignees=[]
+  q.issue.title+=' changed'
+  assert.equal((await q.poll()).status,'idle')
+  q.issue.title=q.issue.title.slice(0,-8)
+  q.addComment('<!-- dsh-claim:another-session -->')
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal(q.api.posts,0)
+})
+
+test('a historical ticket must cite the designated source file',async t=>{
+  const q=await olderFixture(t)
+  q.policy.backlog.items[0].source='another.txt'
+  q.savePolicy()
+  const {task}=await q.poll()
+  const result=await q.run('run_job','target',{revision:1})
+  await assert.rejects(q.runTool('workspace_task',{action:'update',task_id:task.task_id,revision:2,
+    progress:'wrong evidence',next:'review',stage:'ready_for_review',checkpoint:{scope:task.subject,
+      observation:'Checked',continuation:'criterion_checked',criterion_result:'met',evidence:[
+        {path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'},
+        {path:'checks/sample/source.txt',line:1,excerpt:'monitored = false'}]}},{from:'target'}),/引用对应源码/)
+})

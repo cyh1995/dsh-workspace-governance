@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto'
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
 // Ordinary issues only supply a question. All files, executables and acceptance
 // steps come from an operator-reviewed recipe, never from the GitHub payload.
 export function intakeRules(policy) {
@@ -16,15 +20,50 @@ export function intakeRules(policy) {
   return rules
 }
 
+// An explicit, small queue of previously reviewed issues. A missing entry
+// never grants permission to pick up an arbitrary discussed ticket.
+export function backlogItems(policy) {
+  const jobs = new Set(intakeRules(policy).map(r => r.job))
+  const rows = policy.backlog?.items
+  if (!jobs.size || policy.backlog?.enabled !== true || !Array.isArray(rows) ||
+      rows.length > 8 || new Set(rows.map(r => r?.issue)).size !== rows.length) return []
+  return rows.filter(r => Number.isSafeInteger(r?.issue) && r.issue > 0 &&
+    r.issue < policy.intake.fromIssue && jobs.has(r.job) &&
+    policy.jobs[r.job]?.kind === 'review' && policy.jobs[r.job].enabled === true &&
+    typeof r.recipeDigest === 'string' && /^[a-f0-9]{64}$/u.test(r.recipeDigest) &&
+    policy.jobs[r.job].digest === r.recipeDigest &&
+    Number.isSafeInteger(r.comments) && r.comments >= 0 && r.comments <= 400 &&
+    typeof r.version === 'string' && typeof r.history === 'string' &&
+    /^sha256:[a-f0-9]{64}$/u.test(r.version) && /^[a-f0-9]{64}$/u.test(r.history) &&
+    typeof r.source === 'string' && /^[a-z0-9_-]{1,64}\.txt$/u.test(r.source) && r.source !== 'version.txt' &&
+    typeof r.question === 'string' && r.question.trim() && r.question.length <= 480)
+}
+
+// Pin the human discussion. Only the original task's own claim and reviewed
+// receipt may follow it. Their exact bodies are checked by the queue itself.
+export function backlogMatches(pin, comments, actor, task) {
+  const prior = comments.slice(0,pin.comments)
+  if (prior.length !== pin.comments || prior.some(c => /^<!-- dsh-(?:claim|workspace):/u.test(c.body)) ||
+      hash(prior.map(c=>[c.id,c.user?.id,c.created_at,c.updated_at,c.body])) !== pin.history) return false
+  const extra = comments.slice(pin.comments)
+  return extra.length <= 2 && extra.every((c,i) => c.user?.id === actor.id && c.created_at === c.updated_at &&
+    c.body?.startsWith(i === 0 ? '<!-- dsh-claim:' + task + ' -->' : '<!-- dsh-workspace:' + task + ':'))
+}
+
 export function intakeJob(policy, issue, approvers) {
   const rules = intakeRules(policy)
-  if (!rules.length || !Number.isSafeInteger(issue.number) || issue.number < policy.intake.fromIssue ||
+  if (!rules.length || !Number.isSafeInteger(issue.number) ||
       !approvers.includes(issue.user?.id) || issue.state !== 'open' || issue.pull_request || issue.locked ||
       !Array.isArray(issue.assignees) || issue.assignees.length || !Array.isArray(issue.labels) ||
       issue.labels.some(l => !['bug','enhancement'].includes(l?.name)) ||
       typeof issue.title !== 'string' || !issue.title.trim() || issue.title.length > 220 ||
       /^\s*\[job:/iu.test(issue.title) || typeof issue.body !== 'string' || !issue.body.trim() ||
       Buffer.byteLength(JSON.stringify(issue.body)) > 4096) return
+  if (issue.number < policy.intake.fromIssue) {
+    const pin = backlogItems(policy).find(r => r.issue === issue.number)
+    if (pin?.version === 'sha256:' + hash([policy.repository,issue.number,issue.title,issue.body])) return pin.job
+    return
+  }
   const title = issue.title.normalize('NFKC').toLowerCase()
   const matches = rules.filter(r => r.titles.some(t => title.includes(t.normalize('NFKC').toLowerCase())))
   if (matches.length !== 1) return
