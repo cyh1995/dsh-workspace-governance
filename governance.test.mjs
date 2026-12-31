@@ -3706,3 +3706,162 @@ test('a historical ticket must cite the designated source file',async t=>{
         {path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'},
         {path:'checks/sample/source.txt',line:1,excerpt:'monitored = false'}]}},{from:'target'}),/引用对应源码/)
 })
+
+async function backlogPair(t, opts={}) {
+  const q=await olderFixture(t)
+  const {createHash}=await import('node:crypto')
+  const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
+  q.api.second={...q.issue,number:53,title:'Second historical discussion',comments:0}
+  q.api.secondComments=[]
+  const first=q.policy.backlog.items[0]
+  q.policy.backlog.items.push({...first,issue:53,comments:0,history:hash([]),
+    version:'sha256:'+hash([q.policy.repository,53,q.api.second.title,q.issue.body])})
+  if(!opts.disabled) q.policy.backlog.continueMinutes=1
+  q.savePolicy()
+  q.save({workers:['target'],cooldownMinutes:30})
+  q.settings.githubQueue.inboxWake=true
+  const worker=q.agents.get('target'), lead=q.agents.get('source')
+  const polls=[], notifications=[], timers=[]
+  worker.followup=async m=>polls.push(m)
+  lead.followup=async m=>{notifications.push(m); if(opts.uncertain) throw Error('uncertain')}
+  if(opts.offline) q.agents.delete('source')
+  let dispose
+  q.ctx.effect=fn=>{dispose=fn()}
+  apply(q.ctx,q.settings)
+  const orig=globalThis.setTimeout
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms<50000) return orig(fn,ms,...args)
+    const timer={fn,due:Date.now()+ms,unref(){}}
+    timers.push(timer)
+    return timer
+  })
+  const {task}=await q.run('poll')
+  const result=await q.run('run_job','target',{revision:1})
+  const evidence=[{path:result.result.path,line:1,excerpt:'PASS demo '+task.task_id+' 1'},
+    {path:'checks/sample/source.txt',line:1,excerpt:'monitored = false'}]
+  await q.runTool('workspace_task',{action:'update',task_id:task.task_id,revision:2,
+    progress:'Private observation',next:'review',stage:'ready_for_review',checkpoint:{scope:task.subject,
+      observation:'Flag is off',continuation:'criterion_checked',criterion_result:'met',evidence}},{from:'target'})
+  await q.run('accept','qa',{revision:3,note:'independent QA'})
+  const published=await q.run('publish','qa',{revision:4})
+  const wake=async()=>{
+    const timer=timers.at(-1)
+    assert.ok(timer,'next worker timer')
+    Date.now.mock.mockImplementation(()=>timer.due)
+    await timer.fn()
+  }
+  return {...q,lead,notifications,timers,polls,published,wake,dispose}
+}
+
+test('opt-in backlog wakes after publication and can continue only after the normal poll throttle',async t=>{
+  const q=await backlogPair(t)
+  assert.equal(q.published.status,'assessed')
+  assert.equal(q.timers.length,1)
+  assert.equal((await q.run('poll')).reason,'poll_throttled')
+  assert.ok(q.timers[0].due-Date.now()>=300000 && q.timers[0].due-Date.now()<302000)
+  await q.wake()
+  assert.equal(q.polls.length,1)
+  assert.match(q.polls[0].content[0].text,/workspace_issue_queue poll/)
+  const next=await q.run('poll')
+  assert.equal(next.task.github.issue_number,53)
+  assert.equal(q.api.posts,3)
+  assert.deepEqual(q.api.closed,[])
+})
+
+for(const mode of ['disabled','paused','retired','changed','disposed','new-batch','renamed','offline']) {
+  test('no stale backlog continuation when '+mode, async t=>{
+    const q=await backlogPair(t,{disabled:mode==='disabled'})
+    if(mode==='disabled'){
+      assert.equal(q.timers.length,0)
+      assert.equal((await q.poll()).reason,'cooldown')
+      return
+    }
+    if(mode==='paused') q.save({workers:[]})
+    if(mode==='retired') q.policy.backlog.enabled=false
+    if(mode==='changed') q.api.secondComments.push({id:345,body:'wait'})
+    if(mode==='disposed') q.dispose()
+    if(mode==='new-batch') q.policy.backlog.items[1].question='another scope'
+    if(mode==='renamed') q.api.second.title='Edited'
+    if(mode==='offline') q.agents.delete('target')
+    q.savePolicy()
+    await q.wake()
+    assert.equal(q.polls.length,0)
+    assert.equal(q.api.posts,2)
+  })
+}
+
+test('assessment notifications survive offline publication and recover once for the original assistant',async t=>{
+  const q=await backlogPair(t,{offline:true})
+  assert.equal(q.published.notification,'pending')
+  q.agents.set('source',q.lead)
+  const status=async()=>(await q.run('decisions','source')).items[0]
+  assert.equal((await status()).notification,'pending')
+  const reload=async()=>{
+    q.listeners.get('agent/created')({agent:q.lead})
+    for(let i=0;i<4;i++) await new Promise(resolve=>setImmediate(resolve))
+  }
+  await reload()
+  assert.equal((await status()).notification,'queued')
+  assert.equal((await status()).progress,'Private observation')
+  await reload()
+  assert.equal(q.notifications.length,1)
+  assert.match(JSON.stringify(q.notifications[0]),/#51/)
+  assert.doesNotMatch(JSON.stringify(q.notifications[0]),/Private observation/)
+  assert.equal(q.api.posts,2)
+})
+
+test('unknown assistant delivery remains visible and is never auto-retried',async t=>{
+  const q=await backlogPair(t,{uncertain:true})
+  assert.equal(q.published.notification,'unknown')
+  q.listeners.get('agent/created')({agent:q.lead})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal((await q.run('decisions','source')).items[0].notification,'unknown')
+  assert.equal(q.notifications.length,1)
+  assert.equal(q.api.posts,2)
+})
+
+test('the shorter gap cannot be used by a newly explicit job',async t=>{
+  const q=await backlogPair(t)
+  q.api.explicit=true
+  Object.assign(q.api.second,{title:'[job:demo] urgent',body:'Check the urgent task',labels:[{name:'dsh:job'}]})
+  const result=await q.poll()
+  assert.equal(result.reason,'cooldown')
+  assert.equal(q.api.posts,2)
+})
+
+test('a longer batch interval takes effect before the next claim',async t=>{
+  const q=await backlogPair(t)
+  q.policy.backlog.continueMinutes=20
+  q.savePolicy()
+  await q.wake()
+  assert.equal(q.polls.length,0)
+  assert.equal((await q.run('poll')).reason,'cooldown')
+  assert.equal(q.api.posts,2)
+})
+
+test('a long pinned discussion only supplies a hash, and cannot be ingested as a new issue',async t=>{
+  const q=await olderFixture(t)
+  const {createHash}=await import('node:crypto')
+  q.issue.body='never include this '.repeat(900)
+  const pin=q.policy.backlog.items[0]
+  pin.version='sha256:'+createHash('sha256').update(JSON.stringify([q.policy.repository,51,q.issue.title,q.issue.body])).digest('hex')
+  q.savePolicy()
+  const preview=await q.run('preview','source')
+  assert.equal(preview.mode,'candidate')
+  assert.doesNotMatch(JSON.stringify(preview),/never include this/)
+  q.policy.intake.fromIssue=51
+  q.savePolicy()
+  await assert.rejects(q.run('preview','source'))
+})
+
+test('a new assistant identity cannot inherit queued notices for a different recipient',async t=>{
+  const q=await backlogPair(t,{offline:true})
+  const replacement={session:{id:'otherlead',cwd:q.lead.session.cwd},followup:m=>q.notifications.push(m)}
+  q.agents.set('otherlead',replacement)
+  const settings={...q.settings,taskRouting:{...q.settings.taskRouting,supervisorSession:'otherlead'},
+    githubQueue:{...q.settings.githubQueue,supervisorSession:'otherlead'}}
+  apply(q.ctx,settings)
+  q.listeners.get('agent/created')({agent:replacement})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(q.notifications.length,0)
+})

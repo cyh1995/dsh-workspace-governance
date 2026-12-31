@@ -58,7 +58,9 @@ export function intakeJob(policy, issue, approvers) {
       issue.labels.some(l => !['bug','enhancement'].includes(l?.name)) ||
       typeof issue.title !== 'string' || !issue.title.trim() || issue.title.length > 220 ||
       /^\s*\[job:/iu.test(issue.title) || typeof issue.body !== 'string' || !issue.body.trim() ||
-      Buffer.byteLength(JSON.stringify(issue.body)) > 4096) return
+      // For selected old discussions only the hash is used. The worker sees
+      // the short reviewed question, never the long original body.
+      Buffer.byteLength(JSON.stringify(issue.body)) > (issue.number < policy.intake.fromIssue ? 65536 : 4096)) return
   if (issue.number < policy.intake.fromIssue) {
     const pin = backlogItems(policy).find(r => r.issue === issue.number)
     if (pin?.version === 'sha256:' + hash([policy.repository,issue.number,issue.title,issue.body])) return pin.job

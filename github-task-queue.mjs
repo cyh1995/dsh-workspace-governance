@@ -1,3 +1,4 @@
+import { assessmentNotices } from './assessment-notices.mjs'
 import { compressionTool, inboxRuntime, reviewStage } from './inbox-runtime.mjs'
 import { currentUserInput } from './issue-consent.mjs'
 import { notifyRole, recordNames, userDecision } from './supervisor-desk.mjs'
@@ -344,7 +345,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     const stat = await ctx.fs.stat(target, signal)
     const active = []
     const records = []
-    let lastAccepted = 0
+    let lastAccepted = 0, lastCompleted
     if (stat) {
       if (stat.type !== 'file' || stat.size > 4096) throw new Error('自领记录异常。')
       const slot = JSON.parse((await files.read(path)).content)
@@ -365,15 +366,15 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         } else {
           const accepted = Date.parse(prior.updated_at)
           if (!Number.isFinite(accepted)) throw new Error('验收时间无效。')
-          lastAccepted = Math.max(lastAccepted, accepted)
+          if (accepted > lastAccepted) { lastAccepted = accepted; lastCompleted = prior }
         }
       }
     }
-    return { active, records, lastAccepted, target, stat }
+    return { active, records, lastAccepted, lastCompleted, target, stat }
   }
-  async function reserve(files, task, exec, id) {
+  async function reserve(files, task, exec, id, snapshot) {
     const { signal } = exec
-    const { active, records, lastAccepted, target, stat } = await readSlots(files, exec)
+    const { active, records, lastAccepted, lastCompleted, target, stat } = await readSlots(files, exec)
     const policy = readPolicy()
     if (!policy.workers.includes(id)) return 'dispatch_only'
     if (!policy.maxActive) return 'paused'
@@ -381,7 +382,11 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (active.includes(task)) return
     if (active.length !== records.length) return 'workspace_busy'
     if (active.length >= policy.maxActive) return 'workspace_busy'
-    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return 'cooldown'
+    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) {
+      const pair = snapshot?.plan.backlog && jobs?.continuation(lastCompleted)
+      if (!pair || pair.key !== snapshot.approval.job?.batch ||
+          Date.now() < lastAccepted + pair.minutes * 60000) return 'cooldown'
+    }
     const reservation = active.length ? { schema: 2, tasks: [...active, task] } : { schema: 1, task_id: task }
     try {
       await writeWorkspaceTask(ctx, target, reservation,
@@ -408,7 +413,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (plan.assessment && snapshot.comments.length !== (plan.backlog?.comments ?? 0)) return { status:'idle', reason:'already_discussed' }
     if (inbox && claimComments(snapshot).length) throw new Error('原卡已有领取记录，先查原宿主。')
     const task_id = taskId(repository, number)
-    const reason = await reserve(files, task_id, exec, id)
+    const reason = await reserve(files, task_id, exec, id, snapshot)
     if (reason) return { status: 'idle', reason }
     const now = new Date().toISOString()
     const record = {
@@ -616,7 +621,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         const posted = { ...latest.record, github_publication: publication }
         await checkClosingReceipt(files, posted, exec.signal, 'open')
         assertCloseActive()
-        if (record.github.job?.assessment) publication.assessed = true
+        if (record.github.job?.assessment) {
+          publication.assessed = true
+          if (notices) Object.assign(publication,{assistant:supervisorSession, notification:'pending'})
+        }
         else {
           publication.recommended = true
           publication.recommendedAt = new Date().toISOString()
@@ -625,7 +633,18 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       await writeWorkspaceTask(ctx, target, { ...latest.record, github_publication: publication },
         { kind: 'replaceIfVersion', version }, exec)
       if (publication.assessed) {
-        const notification = await alert(exec,record,'现状核查已复核，汇总结论及下一步，保留原需求')
+        // The receipt is committed. Neither a wake nor a notice can undo it.
+        try {
+          if (config.inboxWake && record.github.job?.batch) {
+            const slot = await readSlots(files, exec)
+            if (slot.lastCompleted?.task_id === record.task_id && !slot.active.length) {
+              const wait = await backlogWait(files,slot,exec.signal)
+              if (wait) runtime?.cooldown(wait)
+            }
+          }
+        } catch { /* The existing schedule remains active. */ }
+        const notification = notices ? await notices.deliver(files,exec,[record.task_id])
+          : await alert(exec,record,'现状核查已复核，汇总结论及下一步，保留原需求')
         return { status:'assessed', issue:number, revision:record.revision, comment:comment.html_url, notification }
       }
       if (reviewedPublication) {
@@ -672,9 +691,28 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       throw error
     }
   }
+  async function backlogWait(files, slot, signal, live = false) {
+    if (!config.inboxWake || slot.active.length) return
+    const prior = slot.lastCompleted
+    const pair = jobs?.continuation(prior)
+    if (!pair || prior.github.repository !== repository || prior.github_review?.by !== reviewerSession ||
+        prior.assignment.owner_session !== worker) return
+    for (const pin of pair.pins) {
+      if (await existing(files,pin.issue,signal)) continue
+      if (live) {
+        const item = await backlogSnapshot(pin,signal)
+        if (item?.approval.state !== 'ready' || item.comments.length !== pin.comments ||
+            item.approval.job?.batch !== pair.key) continue
+      }
+      const interval = Math.min(pair.minutes,readPolicy().cooldownMinutes)
+      return { status:'idle', reason:'cooldown', backlog_after:prior.task_id,
+        next_eligible:new Date(slot.lastAccepted + interval * 60000).toISOString() }
+    }
+  }
   async function scan(files, id, exec, policy) {
     const { signal } = exec
-    const { records, active, lastAccepted } = await readSlots(files, exec)
+    const slot = await readSlots(files, exec)
+    const { records, active, lastAccepted } = slot
     const own = records.find(r => r.assignment.owner_session === id)
     if (own) {
       if (own.github?.repository !== repository || !onRoute(id, own.assignment.route)) throw new Error('原领取路线或仓库已变。')
@@ -697,8 +735,14 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     }
     if (inbox && active.length !== records.length) return { status: 'blocked', reason: 'missing_reserved_record' }
     if (records.length >= policy.maxActive) return { status: 'idle', reason: 'workspace_busy' }
-    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) return { status: 'idle', reason: 'cooldown',
-      ...(jobs || runtime ? {next_eligible:new Date(lastAccepted + policy.cooldownMinutes*60_000).toISOString()} : {}) }
+    const standardDue = lastAccepted + policy.cooldownMinutes * 60000
+    const waiting = () => ({ status:'idle', reason:'cooldown',
+      ...(jobs || runtime ? {next_eligible:new Date(standardDue).toISOString()} : {}) })
+    if (Date.now() < standardDue) {
+      const wait = await backlogWait(files,slot,signal)
+      if (!wait) return waiting()
+      if (Date.now() < Date.parse(wait.next_eligible)) return wait
+    }
     const candidates = []
     const cards = await client.issues(issueLabel, signal)
     if (jobs) cards.push(...await client.issues(JOB_LABEL, signal))
@@ -728,6 +772,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       const plan = candidates[(start + i) % candidates.length]
       const snapshot = await inspect(plan.issue_number, signal, { skipInvalid: true })
       if (!snapshot || snapshot.approval.state !== 'ready' || snapshot.plan.revision !== plan.revision) continue
+      if (Date.now() < standardDue) return waiting()
       cursor.delete(id)
       return claim(files, id, exec, snapshot)
     }
@@ -741,6 +786,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         const live = await inspect(issue.number,signal,{skipInvalid:true})
         if (!live?.plan.assessment || live.approval.state !== 'ready' || live.comments.length ||
             live.plan.revision !== candidate.revision || live.plan.assessment !== candidate.assessment) continue
+        if (Date.now() < standardDue) return waiting()
         return claim(files,id,exec,live)
       }
     }
@@ -773,9 +819,22 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     } }
   }
   const worker = [...workers][0]
+  const notices = jobs && config.inboxWake === true ? assessmentNotices(ctx, {
+    repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,root:workspaceRoot,
+    daily:supervisorPreviewRoot, active() { assertCloseActive(); return true },
+  }) : undefined
   const runtime = inbox && config.inboxWorkspaceRoot ? inboxRuntime(ctx, {
     worker, repository, reviewer: reviewerSession, wake: config.inboxWake === true,
     policy: readPolicy, lastPoll: () => recentPolls.get(worker),
+    supervisor:supervisorSession, recoverNotices:notices?.recover,
+    async canContinue(agent,signal,key) {
+      const exec = {agent,signal}
+      const files = await workspaceFiles(ctx,workspaceRoot,exec)
+      const slot = await readSlots(files,exec)
+      if (slot.lastCompleted?.task_id !== key) return false
+      const wait = await backlogWait(files,slot,signal,true)
+      return !!wait && Date.now() >= Date.parse(wait.next_eligible)
+    },
     async state(agent, signal) {
       const exec = { agent, signal }
       const files = await workspaceFiles(ctx, workspaceRoot, exec)
@@ -1039,7 +1098,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     return definedFields({ issue:r.github.issue_number, revision:r.revision, action, title:r.subject, url:r.github.url,
       owner:actorName(r.assignment.owner_session), reviewer:r.github_review && actorName(r.github_review.by),
       progress:r.progress, review:r.github_review?.note, attention:r.github.attention, evidence:r.checkpoint?.evidence,
-      comment_id:r.github_publication?.comment_id, job:job?.name })
+      comment_id:r.github_publication?.comment_id, notification:r.github_publication?.notification, job:job?.name })
   }
 
   async function decision(files, args, exec) {
@@ -1057,7 +1116,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
             next:stage === 'check_publication' ? 'check_original_publication' : 'review_next' })
         }
         const item = pending(record)
-        if (item?.action === 'follow_up' && !args.issue && Date.parse(record.updated_at) < (args.since ?? Date.now()-86400000)) continue
+        if (item?.action === 'follow_up' && !args.issue && !['pending','unknown'].includes(item.notification) && Date.parse(record.updated_at) < (args.since ?? Date.now()-86400000)) continue
         if (item && (!args.issue || args.issue === item.issue)) items.push(item)
       }
       return handoffs.length ? {items, handoffs} : {items}

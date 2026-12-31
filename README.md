@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.8
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.9
 ```
 
-`v0.6.8` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.6.9` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -308,7 +308,7 @@ readOnlyPilot:
 
 从 v0.6.3 起，可在受管队列中[启用普通工单初查](docs/assistant.md#普通工单初查)。当没有可领取的明确任务时，同一 Worker 可核查新工单，QA 复核后助理汇总实际结论。原单保持开放。用 `policy` 查看最近的扫描与验收查询。
 
-从 v0.6.8 起，可以[挑选有过讨论的旧工单](docs/assistant.md#已讨论的旧工单)做只读复核。先处理明确任务和新单，空闲再按名单逐张领取。修改名单无需升级插件。
+从 v0.6.8 起，可以[挑选有过讨论的旧工单](docs/assistant.md#已讨论的旧工单)做只读复核。先处理明确任务和新单，空闲再按名单逐张领取。修改名单无需升级插件。v0.6.9 支持为同一批只读复核设置单独的续领间隔，助理离线时保留待送提醒。
 
 从 v0.5.8 起，已配置的队列主管可在日常主工作区执行 `workspace_issue_queue` 的 `preview`，读取 GitHub 原卡、审批状态和当前版本的批准命令。预览不会发送批准、读取隔离台账或触发领取。v0.6.1 起，助理也可从主工作区调用 `list` 查工单摘要。日常队列的 `can_auto_claim` 表示调用会话能否自领，`auto_claim_enabled` 表示策略是否允许登记的 Worker 自领。实际投递看宿主记录。领取和验收仍限原角色和工作区。
 

@@ -51,6 +51,20 @@ export function managedJobs(ctx, root, inboxRoot, config) {
   function backlog() {
     return backlogItems(policy().p)
   }
+  // Only a verified pair in the very same opt-in review batch gets the shorter interval.
+  function batch(p) {
+    const minutes = p.backlog?.continueMinutes
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) return
+    const pins = backlogItems(p)
+    if (pins.length < 2) return
+    return { minutes, pins, key:sha(JSON.stringify([p.runner,p.worker,p.intake,pins])) }
+  }
+  function continuation(prior) {
+    const job = prior?.github?.job
+    if (!job?.batch || !prior.github_publication?.assessed || job.level !== 1 || !job.assessment) return
+    const current = batch(policy().p)
+    if (current?.key === job.batch) return current
+  }
   function resolve(issue, revision) {
     const ordinary = !issue.labels.some(l => l.name === JOB_LABEL)
     const { p, hash } = policy()
@@ -67,7 +81,7 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     const pin = ordinary && backlogItems(p).find(r => r.issue === issue.number)
     const binding = sha(JSON.stringify([p.runner, p.worker, p.root, p.inbox, name, recipe,
       ...(ordinary ? [p.intake] : []), ...(pin ? [pin] : [])]))
-    return { name, level, binding, hash, runner: p.runner, ordinary, pin }
+    return { name, level, binding, hash, runner: p.runner, ordinary, pin, batchKey:pin && batch(p)?.key }
   }
   function authorize(issue, plan, approval) {
     const job = resolve(issue, plan.revision)
@@ -75,11 +89,16 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     if (!job || (job.ordinary && (job.name !== plan.assessment || !isDeepStrictEqual(job.pin,plan.backlog))) ||
         !['awaiting_approval','ready'].includes(approval.state)) return { state: 'job_not_authorized' }
     const { name, level, binding } = job
-    return { ...approval, state: 'ready', actor: 'policy:' + name, job: { name, level, binding, ...(job.ordinary ? { assessment:true } : {}), ...(job.pin ? { source:job.pin.source } : {}) } }
+    const grant = { name, level, binding, ...(job.ordinary ? { assessment:true } : {}),
+      ...(job.pin ? { source:job.pin.source } : {}), ...(job.batchKey ? { batch:job.batchKey } : {}) }
+    return { ...approval, state:'ready', actor:'policy:' + name, job:grant }
   }
   function status() {
     const { p } = policy()
-    return { enabled: p.enabled === true, backlog:backlogItems(p).map(r=>r.issue), intake: intakeRules(p).map(r => r.job), jobs: Object.keys(p.jobs).filter(k =>
+    const enabledBatch = batch(p)
+    return { enabled: p.enabled === true, backlog:backlogItems(p).map(r=>r.issue),
+      ...(enabledBatch ? {backlog_continue_minutes:enabledBatch.minutes} : {}),
+      intake: intakeRules(p).map(r => r.job), jobs: Object.keys(p.jobs).filter(k =>
       namePattern.test(k) && p.jobs[k]?.enabled === true && Object.hasOwn(levels, p.jobs[k].kind)) }
   }
   async function run(found, snapshot, args, exec, files, recheck) {
@@ -148,5 +167,5 @@ export function managedJobs(ctx, root, inboxRoot, config) {
     return 'L5 #' + issue.number + ' · ' + job.name + ' · ' + recipe.operation + ' · ' + recipe.target +
       ' · ' + recipe.summary + ' · SHA256 ' + recipe.sha256 + ' · ' + revision
   }
-  return { authorize, status, run, describe, intake, shortlist, backlog }
+  return { authorize, status, run, describe, intake, shortlist, backlog, continuation }
 }

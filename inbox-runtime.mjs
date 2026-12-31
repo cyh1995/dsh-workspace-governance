@@ -27,7 +27,7 @@ export function reviewStage(r, worker, reviewer) {
   return pub ? 'check_publication' : 'awaiting_publish'
 }
 
-export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, policy, lastPoll }) {
+export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, policy, lastPoll, canContinue, supervisor, recoverNotices }) {
   const roles = new Map([[worker, 'worker'], [reviewer, 'qa']])
   const attached = new Map()
   const turns = new WeakMap()
@@ -60,13 +60,28 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, p
     attached.delete(agent)
     try { release?.() } catch { /* Agent scope may have already disposed its layer. */ }
   }
-  ctx.on('agent/created', ({agent}) => { attach(agent) })
+  let reconnect
+  function recoverAssistant() {
+    if (!recoverNotices || lifetime.signal.aborted || reconnect) return
+    reconnect = setImmediate(async () => {
+      reconnect = undefined
+      if (lifetime.signal.aborted) return
+      try { await recoverNotices(AbortSignal.any([lifetime.signal,AbortSignal.timeout(10000)])) }
+      catch { /* A failed reconnect leaves the published records in decisions. */ }
+    })
+  }
+  ctx.on('agent/created', ({agent}) => {
+    attach(agent)
+    if ([supervisor,reviewer].includes(agent?.session?.id)) recoverAssistant()
+  })
   ctx.on('agent/disposed', ({agent}) => { detach(agent) })
   function attachExisting() {
     for (const id of roles.keys()) attach(live(id))
+    recoverAssistant()
   }
   ctx.effect?.(() => () => {
     lifetime.abort()
+    clearImmediate(reconnect)
     clearTimeout(timer)
     for (const agent of attached.keys()) detach(agent)
   })
@@ -148,7 +163,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, p
     catch { /* A committed handoff must never become a failed tool call. */ }
   }
 
-  // One timer only after an actual cooldown result. A new poll supersedes
+  // A cooldown result or a published review can arm one timer. A poll supersedes
   // this timer. Recheck the file policy, throttle, slots and real cooldown.
   function cooldown(result) {
     clearTimeout(timer)
@@ -156,18 +171,23 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, p
     if (lifetime.signal.aborted || !wake || result.reason !== 'cooldown' || !result.next_eligible) return
     try {
       const poll = lastPoll()
-      const due = Math.max(Date.parse(result.next_eligible), poll + policy().pollMinutes * 60000)
+      const due = Math.max(Date.parse(result.next_eligible), (poll ?? 0) + policy().pollMinutes * 60000)
       last.worker_due = new Date(due).toISOString()
-      timer = setTimeout(async () => {
+      const scheduled = timer = setTimeout(async () => {
+        if (timer !== scheduled || lifetime.signal.aborted) return
         delete last.worker_due
         last.worker_wake = 'fallback'
         try {
           const agent = live(worker)
           if (!enabled(agent) || !agent.followup || agent.status === 'running') return
+          if (result.backlog_after && !await canContinue(agent,
+              AbortSignal.any([lifetime.signal,AbortSignal.timeout(15000)]),result.backlog_after)) return
           const { active, lastAccepted } = await check(agent, lifetime.signal)
           const p = policy()
-          if (!enabled(agent) || agent.status === 'running' || active.length || lastPoll() !== poll ||
-              Date.now() < poll + p.pollMinutes * 60000 || Date.now() < lastAccepted + p.cooldownMinutes * 60000) return
+          if (timer !== scheduled || !enabled(agent) || agent.status === 'running' || active.length || lastPoll() !== poll ||
+              Date.now() < (poll ?? 0) + p.pollMinutes * 60000 ||
+              (!result.backlog_after && Date.now() < lastAccepted + p.cooldownMinutes * 60000)) return
+          timer = undefined
           last.worker_wake = 'unknown'
           await agent.followup(message(POLL))
           last.worker_wake = 'queued'
