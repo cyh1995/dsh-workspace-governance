@@ -41,7 +41,7 @@ function fixture(t,override={}) {
     source:async()=>f.ready,verifyTarget:async()=>{if(f.change)throw Error('changed')},verify:async()=>{if(f.change)throw Error('changed')},
     client:{viewer:async()=>({id:1}),comments:async()=>comments,comment:async(n,body)=>{
       assert.equal(n,plan.issue)
-      const c = {id:10,body,user:{id:1},created_at:'t',updated_at:'t'}
+      const c = {id:10+comments.length,body,user:{id:1},created_at:'t',updated_at:'t'}
       comments.push(c)
       if(f.lost) throw Error('lost')
       return c
@@ -368,4 +368,113 @@ test('successful native recovery continues the same delivery without a second pr
   assert.equal((await f.call('eng','run')).status,'prepared')
   assert.equal(online,true)
   assert.equal(f.calls.length,1)
+})
+
+async function failAtPublish(f,reason='head_changed_since_qa') {
+  f.fake=undefined
+  await f.call('eng','run')
+  const vote=await f.call('qa','review')
+  await f.call('qa','accept',vote.digest)
+  f.fake={status:'blocked',reason}
+  await f.call('eng','run')
+  f.fake=undefined
+  return vote
+}
+test('upgrade keeps a legacy failed delivery and its QA vote, then binds a fresh round to its report',async t=>{
+  const f=fixture(t)
+  const old=await failAtPublish(f)
+  assert.equal((await f.call('eng','status')).next,null)
+  // 0.7.1 did not retain the posting time in a completed record.
+  for(const [path,content] of f.files) if(path.endsWith('.json') && path.startsWith('/daily/')){
+    const r=JSON.parse(content)
+    delete r.reportAt
+    r.at=new Date(Date.parse(r.at)+500).toISOString()
+    f.files.set(path,JSON.stringify(r))
+  }
+  const snapshot=new Map(f.files)
+  f.opts.headRetries=2
+  f.restart()
+  await f.q.wake()
+  assert.match(f.messages.at(-1)[1],/· prepare/)
+  const next=await f.call('eng','status')
+  assert.equal(next.attempt,2)
+  assert.equal(next.previous_report,10)
+  assert.equal(next.review,null)
+  assert.equal(next.next,'prepare')
+  const base='2'.repeat(40)
+  f.fake={base}
+  await Promise.allSettled([f.call('eng','run'),f.call('eng','run')])
+  assert.equal(f.calls.length,3)
+  const current=await f.call('qa','review')
+  assert.equal(current.base,base)
+  await assert.rejects(f.call('qa','accept',old.digest),/stale_review/)
+  await f.call('qa','accept',current.digest)
+  f.restart()
+  const done=await f.call('eng','run')
+  assert.equal(done.report,11)
+  assert.equal(done.status,'published')
+  assert.ok(f.calls.at(-1).command.endsWith(base))
+  assert.match(f.comments[1].body,/接续回执 10/)
+  assert.notEqual(f.comments[0].body.split('\n')[0],f.comments[1].body.split('\n')[0])
+  for(const [path,content] of snapshot) assert.equal(f.files.get(path),content)
+  f.restart()
+  await f.call('eng','run')
+  assert.equal(f.calls.length,4)
+})
+test('a retry requires a matching immutable remote report and unpaused authority',async t=>{
+  const f=fixture(t)
+  f.opts.headRetries=1
+  f.restart()
+  await failAtPublish(f)
+  const [c]=f.comments
+  for(const sample of [[],[c,c],[{...c,body:c.body+' '}],[{...c,updated_at:'edited'}],
+      [{...c,id:18}],[{...c,user:{id:2}}]]) {
+    f.comments.splice(0,f.comments.length,...sample)
+    await assert.rejects(f.call('eng','run'),/check_previous_report/)
+  }
+  f.comments.splice(0,f.comments.length,c)
+  f.pause=true
+  await assert.rejects(f.call('eng','run'),/paused/)
+  f.pause=false
+  f.change=true
+  await assert.rejects(f.call('eng','run'),/changed/)
+  assert.equal(f.calls.length,2)
+})
+test('each retry needs a new vote even for identical evidence, then stops at the limit',async t=>{
+  const f=fixture(t)
+  for(const invalid of [-1,3,1.5,'1']) {
+    f.opts.headRetries=invalid
+    assert.throws(f.restart,/invalid_head_retries/)
+  }
+  f.opts.headRetries=2
+  f.restart()
+  const rounds=[]
+  for(let i=0;i<3;i++) rounds.push(await failAtPublish(f))
+  assert.equal(new Set(rounds.map(x=>x.digest)).size,3)
+  f.restart()
+  const status=await f.call('eng','run')
+  assert.equal(status.attempt,3)
+  assert.equal(status.status,'blocked')
+  assert.equal(status.next,null)
+  assert.equal(f.calls.length,6)
+  assert.equal(f.comments.length,3)
+})
+test('no recovery for an ambiguous or post-write error, nor an exception named like a safe refusal',async t=>{
+  for(const reason of ['unknown_result','remote_changed','reconcile_head','already_served_check_history','shell']) {
+    const f=fixture(t)
+    f.opts.headRetries=2
+    f.restart()
+    if(reason==='shell'){
+      const original=f.services.shell.execute
+      f.services.shell.execute=spec=>{
+        if(spec.command.includes(' publish ')) throw Error('head_changed_since_qa')
+        return original(spec)
+      }
+    }
+    await failAtPublish(f,reason)
+    const status=await f.call('eng','run')
+    assert.equal(status.attempt,1)
+    assert.equal(status.status,'blocked')
+    assert.equal(status.next,null)
+  }
 })

@@ -829,7 +829,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (!jobs || !inbox || !config.inboxWorkspaceRoot || config.inboxWake !== true || !writeBack)
       throw new Error('工程队列需要已启用的独立收件箱和受管作业。')
     const p = Object.freeze({...config.engineering})
-    engineering = engineeringQueue(ctx,{plan:p,web,repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,
+    engineering = engineeringQueue(ctx,{plan:p,web,headRetries:config.engineeringHeadRetries,
+      repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,
       reserved:[routing?.supervisorSession,...Object.values(routing?.routes ?? {})],
       daily:supervisorPreviewRoot,inbox:workspaceRoot,python:config.jobPython ?? 'python',client,active:assertCloseActive,
       async source(files,signal) {
@@ -852,6 +853,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
             !approvers.has(target.user?.id) || !['awaiting_approval','ready'].includes(approval.state) ||
             'sha256:' + sha(JSON.stringify([repository,p.issue,target.title,target.body])) !== p.version)
           throw new Error('target_changed_or_paused')
+        return comments
       },
     })
   }

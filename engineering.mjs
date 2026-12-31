@@ -55,9 +55,10 @@ async function inspectPage(p, main, signal) {
 
 // One locally approved delivery. A GitHub assessment can enqueue a preflight,
 // never authorize a release. QA owns a separate immutable vote in the inbox.
-export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, worker, reviewer, supervisor,
+export function engineeringQueue(ctx, {plan, web, headRetries=0, repository, daily, inbox, worker, reviewer, supervisor,
   reserved, client, python, active, source, verify, verifyTarget}) {
   const p = Object.freeze({...plan})
+  check(Number.isInteger(headRetries) && headRetries >= 0 && headRetries <= 2,'invalid_head_retries')
   const id = p.session
   check(typeof id === 'string' && /^[\w.-]{1,128}$/u.test(id) &&
     ![worker,reviewer,supervisor,...reserved].includes(id) && daily !== inbox &&
@@ -78,7 +79,6 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     web.port === p.port && web.page === p.page.split('/').at(-1),'wrong_service_binding')
   const key = sha(JSON.stringify([repository,p.issue,p.commit]))
   const binding = sha(JSON.stringify([repository,worker,reviewer,python,Object.entries(p).sort()]))
-  const file = dir + '/' + key + '.json'
   const runner = dir + '/' + p.runner + '.py'
   const lifetime = new AbortController()
   const signal = lifetime.signal
@@ -115,14 +115,15 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     }
     return files.target(name)
   }
-  async function slot(files, exec) {
+  async function slot(files, exec, attemptKey, expected) {
+    const file = dir + '/' + attemptKey + '.json'
     const target = await path(files,file,exec.signal)
     const stat = await ctx.fs.stat(target,exec.signal)
     if (stat) check(stat.type === 'file' && stat.size <= 16384,'invalid_record')
     const record = stat ? JSON.parse((await files.read(file)).content) : undefined
-    if (stat) check(record?.binding === binding,'plan_changed')
+    if (stat) check(record?.binding === expected,'plan_changed')
     return {record, save: async data => {
-      const row = {...data,binding,issue:p.issue,by:exec.agent.session.id,at:new Date().toISOString()}
+      const row = {...data,binding:expected,issue:p.issue,by:exec.agent.session.id,at:new Date().toISOString()}
       await writeWorkspaceTask(ctx,target,row,stat ? {kind:'replaceIfVersion',version:stat.version} :
         {kind:'createIfAbsent'},exec)
       return row
@@ -132,21 +133,34 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     const root = exec.agent.session.id === reviewer ? inbox : daily
     const main = await workspaceFiles(ctx,daily,exec,root)
     const work = await workspaceFiles(ctx,inbox,exec,root)
-    const task = await slot(main,exec)
-    const vote = await slot(work,exec)
-    const r = task.record
-    const v = vote.record
-    const proof = r?.proof
-    const digest = proof && sha(JSON.stringify([binding,proof]))
-    if (r) check(r.by === id && ['preparing','prepared','publishing','waiting_service',...terminal].includes(r.status),'invalid_task')
-    if (v) check(v.by === reviewer && v.digest === digest && digest &&
-      ['accept','return'].includes(v.action),'invalid_review')
-    if (r?.status === 'waiting_service') check(p.waitForPage && (r.phase === 'prepare' ? !v && !proof :
-      r.phase === 'publish' && v?.action === 'accept' && !!proof),'invalid_wait')
-    const step = !r ? 'prepare' : r.status === 'waiting_service' ? r.phase : r.status === 'prepared' ? (v ? v.action === 'accept' ? 'publish' : 'return' : 'review') :
-      r.status === 'published' && p.readback && !v?.live ? 'check_live' :
-      terminal.includes(r.status) && (!r.report || r.report === 'pending') ? 'report' : null
-    return {main,work,task,vote,r,v,step,digest}
+    // Keep the original file, digest and marker readable across upgrades. Each
+    // subsequent pair of files is bound to the preceding immutable report.
+    const prior = []
+    let attemptKey = key, expected = binding
+    for (;;) {
+      const task = await slot(main,exec,attemptKey,expected)
+      const vote = await slot(work,exec,attemptKey,expected)
+      const r = task.record
+      const v = vote.record
+      const proof = r?.proof
+      const digest = proof && sha(JSON.stringify([expected,proof]))
+      if (r) check(r.issue === p.issue && r.by === id && ['preparing','prepared','publishing','waiting_service',...terminal].includes(r.status),'invalid_task')
+      if (v) check(v.issue === p.issue && v.by === reviewer && v.digest === digest && digest &&
+        ['accept','return'].includes(v.action),'invalid_review')
+      if (r?.status === 'waiting_service') check(p.waitForPage && (r.phase === 'prepare' ? !v && !proof :
+        r.phase === 'publish' && v?.action === 'accept' && !!proof),'invalid_wait')
+      const step = !r ? 'prepare' : r.status === 'waiting_service' ? r.phase : r.status === 'prepared' ? (v ? v.action === 'accept' ? 'publish' : 'return' : 'review') :
+        r.status === 'published' && p.readback && !v?.live ? 'check_live' :
+        terminal.includes(r.status) && (!r.report || r.report === 'pending') ? 'report' : null
+      const marker = '<!-- dsh-engineering:' + attemptKey + ' -->'
+      if (prior.length >= headRetries || r?.status !== 'blocked' || r.reason !== 'head_changed_since_qa' ||
+          !positive(r.report) || r.result || v?.action !== 'accept' || v.live)
+        return {main,work,task,vote,r,v,step,digest,marker,prior}
+      validate(proof)
+      prior.push({marker,r,v,previous:prior.at(-1)?.r.report})
+      attemptKey = sha(JSON.stringify([attemptKey,r.report]))
+      expected = sha(JSON.stringify([expected,attemptKey]))
+    }
   }
   function validate(x, base) {
     check(x && x.commit === p.commit && x.artifact === p.artifact && x.page === p.page && x.http === true &&
@@ -161,7 +175,7 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     const receipt = await source(state.work,exec.signal)
     check(receipt,'missing_assessment')
     await verify(state.work,receipt,exec.signal)
-    await verifyTarget(exec.signal)
+    await verifyHistory(state,exec)
     if (state.r?.proof) validate(state.r.proof)
     authorize(exec)
   }
@@ -182,6 +196,8 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     const proof = JSON.parse(result.stdout.text)
     if (p.waitForPage && proof.status === 'waiting_service' && proof.phase === step && proof.mutated === false)
       return {status:'waiting_service',phase:step}
+    if (proof.status === 'blocked' && step === 'publish' && proof.reason === 'head_changed_since_qa')
+      return {status:'blocked',reason:proof.reason,proof:r.proof}
     if (proof.status === 'blocked') throw new Error(/^[a-zA-Z0-9_]{1,64}$/u.test(proof.reason) ? proof.reason : 'runner_blocked')
     return validate(proof,base)
   }
@@ -193,6 +209,29 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     if (r.status === 'returned') return 'QA 退回，未发布。'
     return '工程执行暂停，需核对现场。原因 ' + r.reason + '。禁止重复发布。'
   }
+  function reportBody({marker,r,v},stamp,previous) {
+    return marker + '\n工程 Agent · 任务 ' + key + ' · 来源 #' + p.reviewIssue + ' · 候选 ' + p.commit +
+      '\n' + describe(r,v) + '\n' + p.page + ' · SHA256 ' + p.artifact +
+      (r.web === 'started' ? '\n已按需启动本机网页并回读。' : '') +
+      '\n工程 ' + id.slice(-8) + ' · ' + stamp + (v ? ' · QA ' + reviewer.slice(-8) + ' · ' + v.at : '') +
+      (previous ? '\n接续回执 ' + previous + (r.proof ? ' · 复核基线 ' + r.proof.base : '') : '')
+  }
+  async function verifyHistory(state,exec) {
+    const comments = await verifyTarget(exec.signal) ?? await client.comments(p.issue,exec.signal)
+    if (!state.prior.length) return comments
+    const actor = await client.viewer(exec.signal)
+    for (const item of state.prior) {
+      const matches = comments.filter(c=>c.body?.startsWith(item.marker))
+      const c = matches[0]
+      check(matches.length === 1 && c.id === item.r.report && positive(actor.id) && c.user?.id === actor.id &&
+        c.created_at && c.created_at === c.updated_at,'check_previous_report')
+      // Before 0.7.2 the final save replaced the local posting timestamp.
+      const stamp = item.r.reportAt ?? c.body.split('\n').find(line=>line.startsWith('工程 ' + id.slice(-8) + ' · '))?.split(' · ')[1]
+      check(Number.isFinite(Date.parse(stamp)) && new Date(stamp).toISOString() === stamp &&
+        c.body === reportBody(item,stamp,item.previous),'check_previous_report')
+    }
+    return comments
+  }
   async function report(state,exec) {
     const {task,r} = state
     authorize(exec)
@@ -201,13 +240,9 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
       validate(r.result,validate(r.proof).base)
       if (p.readback) check(state.v.live && state.v.field === r.result.field,'missing_live_check')
     }
-    await verifyTarget(exec.signal)
-    const marker = '<!-- dsh-engineering:' + key + ' -->'
-    const body = marker + '\n工程 Agent · 任务 ' + key + ' · 来源 #' + p.reviewIssue + ' · 候选 ' + p.commit +
-      '\n' + describe(r,state.v) + '\n' + p.page + ' · SHA256 ' + p.artifact +
-      (r.web === 'started' ? '\n已按需启动本机网页并回读。' : '') +
-      '\n工程 ' + id.slice(-8) + ' · ' + (r.reportAt ?? r.at) + (state.v ? ' · QA ' + reviewer.slice(-8) + ' · ' + state.v.at : '')
-    const matches = (await client.comments(p.issue,exec.signal)).filter(c=>c.body?.startsWith(marker))
+    const comments = await verifyHistory(state,exec)
+    const body = reportBody(state,r.reportAt ?? r.at,state.prior.at(-1)?.r.report)
+    const matches = comments.filter(c=>c.body?.startsWith(state.marker))
     authorize(exec)
     let posted
     if (r.report === 'pending') {
@@ -223,8 +258,11 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
     check(positive(posted?.id) && posted.body === body,'check_report')
     const current = await load(exec)
     check(current.r?.report === 'pending','report_changed')
-    await current.task.save({...r,report:posted.id})
-    await notifyRole(ctx,exec,supervisor,daily,'工程单 #' + p.issue + ' ' + describe(r,state.v))
+    await current.task.save({...r,reportAt:r.reportAt ?? r.at,report:posted.id})
+    const retry = r.reason === 'head_changed_since_qa' && state.prior.length < headRetries
+    if (retry) kick()
+    const notice = retry ? '发布前基线变动，本轮未写入。已安排重新预检和独立验收。' : describe(r,state.v)
+    await notifyRole(ctx,exec,supervisor,daily,'工程单 #' + p.issue + ' ' + notice)
   }
 
   let wakeResult = 'starting', lastError, waiting, restoration, webRecovery
@@ -254,8 +292,12 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
   }
   function view(s) {
     const status = s.r?.status ?? (waiting === 'prepare' ? 'waiting_service' :
-      provision && !provision.ready() ? 'waiting_session' : wakeResult === 'queued_prepare' ? 'queued' : 'waiting_assessment')
+      provision && !provision.ready() ? 'waiting_session' : wakeResult === 'queued_prepare' ? 'queued' :
+      s.prior.length ? 'retry_pending' : 'waiting_assessment')
     return {task_id:key,issue:p.issue,review_issue:p.reviewIssue,session:id,status,
+      attempt:s.prior.length+1,head_retries:headRetries,
+      ...(s.prior.length ? {previous_report:s.prior.at(-1).r.report} : {}),
+      ...(s.r?.proof ? {base:s.r.proof.base} : {}),
       ...(restoration ? {service_restore:restoration} : {}),
       ...((s.r?.web ?? webRecovery) ? {web:s.r?.web ?? webRecovery} : {}),
       ...(provision ? {session_ready:provision.ready()} : {}),
@@ -332,13 +374,14 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
       let update
       try {
         const result = await run({...locked,step:s.step},exec)
-        if (result.status === 'waiting_service') {
+        if (result.status === 'blocked') update = result
+        else if (result.status === 'waiting_service') {
           deferService(s.step)
           update = {...result,...(s.r?.proof ? {proof:s.r.proof} : {})}
         } else update = result.status === 'prepared' ? {proof:result,status:'prepared'} :
           {proof:s.r.proof,status:'published',result}
       } catch (error) {
-        update = {...claimed,status:'blocked',reason:/^\w{1,64}$/u.test(error.message) ? error.message : 'unknown_result'}
+        update = {...claimed,status:'blocked',reason:error.message !== 'head_changed_since_qa' && /^\w{1,64}$/u.test(error.message) ? error.message : 'unknown_result'}
       }
       if (s.r?.web || webRecovery) update.web = s.r?.web ?? webRecovery
       await locked.task.save(update)
@@ -371,9 +414,10 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
       const restore = !await available(s,timeout)
       if (restore && (!restoreWeb || restoration)) return
       const handoff = restore ? 'restore_web' : s.step
-      if (lastStep !== handoff) hints = 0
+      const hintKey = s.marker + handoff
+      if (lastStep !== hintKey) hints = 0
       if (hints >= 3) return wakeResult = 'check_unanswered_step'
-      if (lastStep === handoff && Date.now() < nextHint) return
+      if (lastStep === hintKey && Date.now() < nextHint) return
       const qa = !restore && ['review','check_live'].includes(s.step)
       const target = qa ? await get(reviewer) : agent
       check(local(target) && target.followup,'recipient_offline')
@@ -381,7 +425,7 @@ export function engineeringQueue(ctx, {plan, web, repository, daily, inbox, work
       if (target.status === 'running' || target.inbox?.nextStep?.length || target.inbox?.nextTurn?.length)
         return wakeResult = 'busy'
       authorize(exec)
-      lastStep = handoff
+      lastStep = hintKey
       nextHint = Date.now()+300000
       hints++
       const hint = restore ? '仅调用一次 workspace_engineering run，按已登记范围检查并恢复本机网页，禁止启动计算服务。' :
