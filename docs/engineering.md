@@ -36,3 +36,17 @@
 看到 `queued` 只能确认已排入收件箱。查 `next`、`live`、`field` 和 `report` 确认实际进度。发布期间断电、执行结果不明或回读异常时，先核对原记录、现场和远端。已尝试写回但应答丢失时，只核对原评论。禁止通过删记录、重复发布或换会话处理。
 
 去掉 `githubQueue.engineering` 并按宿主正常方式重载即可退出。保留工程会话和两份记录。
+
+## 0.7.1 按需接入和本机服务恢复
+
+在 `githubQueue.engineering` 内设置 `hostSession: true`，由 DSH 自己创建或找回配置中指定 ID 的普通会话，并挂到已登记的日常工作区，标题为 `#工单号 · 工程`。宿主需要提供 sessionController、workspaceRegistry 和命名能力。缺少服务时，先看 `wake`。不会寻找登录信息、访问管理端口、恢复归档会话或占用其他会话。只有 `session_ready=true` 才表示身份和目录已匹配。未开启时沿用已有会话。
+
+启用 `readback` 后可设置 `waitForPage: true`。服务离线时，预检、发布前和 QA 回读分别保留当前步骤，由本机定时检查继续。脚本若在首次写入前遇到临时断线，可返回 `status=waiting_service`、原 `phase` 和 `mutated=false`。已经写入或无法判断是否写入时禁止返回这个结果。此时核对现场和原记录，不自动重发。
+
+### 在其他任务中复用
+
+可单独配置 `githubQueue.localWeb`，包含 `port`、`page`（根路径下的 HTML 文件名）、`runner`（已审核脚本的 SHA256）。脚本安装到日常工作区 `runtime/dsh-governance/services/<runner>.py`。宿主调用的参数只有 `status` 和 `ensure`。脚本必须自行限制为已授权的非 GPU 本机服务，核实端口、停令和身份，处理并发，在启动后回读页面。标准输出返回包含 `port` 与 `status` 的单个 JSON 对象，状态可取 ready、offline、started 或 blocked，受阻可加短错误码 reason。
+
+日常助理和已登记的普通执行角色可以用 `workspace_local_web`。只查询用 status，任务确实需要页面时用 ensure。收件箱和只读回执角色不获得启动能力。工具不接受命令、网址或端口参数。移除 localWeb 即可停用，若工程计划引用了它，同时移除对应的 serviceRunner。
+
+工程任务需要自动恢复网页时，将 `engineering.serviceRunner` 设为同一 runner，且页面、端口必须一致。仅在有待办、服务离线时唤醒工程会话。工程会话核对授权与证据后尝试一次，成功后接着做原步骤。若被阻止，`service_restore` 显示原因。服务恢复后自动继续。实际已启动的任务可查 `web=started`。定时检查本身不运行启动脚本，不保持网页常驻。

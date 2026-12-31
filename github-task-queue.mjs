@@ -1,3 +1,4 @@
+import { localWeb } from './local-web.mjs'
 import { engineeringQueue } from './engineering.mjs'
 import { assessmentNotices } from './assessment-notices.mjs'
 import { compressionTool, inboxRuntime, reviewStage } from './inbox-runtime.mjs'
@@ -821,12 +822,14 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     } }
   }
   const worker = [...workers][0]
+  const web = config.localWeb === undefined ? undefined : localWeb(ctx,{config:config.localWeb,routing,
+    supervisor:supervisorSession,root:supervisorPreviewRoot,python:config.jobPython ?? 'python'})
   let engineering
   if (config.engineering !== undefined) {
     if (!jobs || !inbox || !config.inboxWorkspaceRoot || config.inboxWake !== true || !writeBack)
       throw new Error('工程队列需要已启用的独立收件箱和受管作业。')
     const p = Object.freeze({...config.engineering})
-    engineering = engineeringQueue(ctx,{plan:p,repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,
+    engineering = engineeringQueue(ctx,{plan:p,web,repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,
       reserved:[routing?.supervisorSession,...Object.values(routing?.routes ?? {})],
       daily:supervisorPreviewRoot,inbox:workspaceRoot,python:config.jobPython ?? 'python',client,active:assertCloseActive,
       async source(files,signal) {
@@ -1243,5 +1246,5 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     }
     return summary
   }
-  return { tool, runtime, engineering, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
+  return { tool, runtime, engineering, web, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
 }

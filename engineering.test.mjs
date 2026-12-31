@@ -1,3 +1,4 @@
+import { localWeb } from './local-web.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
@@ -26,6 +27,7 @@ function fixture(t,override={}) {
   }})}
   const stat = p=>files.has(p)?{type:'file',size:files.get(p).length,version:files.get(p)}:undefined
   const services = {agents,shell,sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},workingDirectory:{get:s=>s.cwd}}
+  f.services=services
   const ctx = {on(){},effect:fn=>t.after(fn()),get:k=>services[k],fs:{
     processPathFromHostPath:s=>s,resolve:(p,o)=>resolve(o.cwd??'/',p),contains:(p,t)=>p===t||t.startsWith(p+'/'),
     stat,lstat:(p,o)=>stat(resolve(o.cwd,p)),readBytes:p=>Buffer.from(files.get(p)),
@@ -44,6 +46,8 @@ function fixture(t,override={}) {
       if(f.lost) throw Error('lost')
       return c
     }}}
+  f.ctx=ctx
+  f.opts=opts
   f.restart = ()=>{f.q=engineeringQueue(ctx,opts)}
   f.restart()
   f.call = (id,action,digest)=>f.q.tool.execute({action,digest},{agent:agents.get(id),signal:new AbortController().signal})
@@ -151,4 +155,217 @@ test('only independent QA can read back the pinned file and local page before re
     assert.match(f.comments[0].body,ok ? /QA 已独立比对/ : /回读异常/)
     assert.equal(f.calls.length,2)
   }
+})
+
+function native(f) {
+  const ws = {id:'ws',path:'/daily',sessionIds:[]}
+  const rows = new Map()
+  const {agents,services} = f
+  const engineer = agents.get('eng')
+  agents.delete('eng')
+  services.workspaceRegistry = {archivedSessionIds:[],resolveByPath:async()=>ws}
+  services.sessionTitle = {get:s=>({title:rows.get(s.id)?.title})}
+  let created = 0
+  services.sessionController = {
+    list:async()=>({items:[...rows.values()]}),
+    async create({workspaceId,sessionId}) {
+      assert.equal(workspaceId,'ws')
+      assert.equal(sessionId,'eng')
+      created++
+      ws.sessionIds.push(sessionId)
+      rows.set(sessionId,{sessionId,cwd:'/daily',blank:true,running:false})
+      agents.set(sessionId,engineer)
+      if (f.dropCreate) throw Error('lost_create_response')
+      return {sessionId}
+    },
+    async rename({sessionId,title}) {
+      rows.get(sessionId).title=title
+      return {title}
+    },
+    async resolveAgent(sessionId) {
+      assert.equal(sessionId,'eng')
+      agents.set(sessionId,engineer)
+      return {agent:engineer}
+    },
+  }
+  return {rows,ws,count:()=>created}
+}
+
+test('no management transport: recover a lost host create, reuse cold session, survive supervisor absence',async t=>{
+  const f=fixture(t,{hostSession:true})
+  const h=native(f)
+  f.agents.delete('lead')
+  f.dropCreate=true
+  await Promise.all([f.q.wake(),f.q.wake()])
+  assert.equal(f.messages.length,0)
+  assert.equal(h.count(),1)
+  f.restart()
+  await f.q.wake()
+  assert.equal(h.rows.get('eng').title,'#3 · 工程')
+  assert.equal(f.messages[0][0],'eng')
+  f.agents.delete('eng')
+  f.restart()
+  await f.q.wake()
+  assert.equal((await f.call('eng','status')).session_ready,true)
+  assert.equal((await f.call('eng','run')).status,'prepared')
+  assert.equal(h.count(),1)
+})
+test('no title collision, foreign directory, archived session or service absence can redirect a delivery',async t=>{
+  for (const reason of ['session_controller_unavailable','engineer_archived','duplicate_engineer','wrong_engineer','occupied_engineer']) {
+    const f=fixture(t,{hostSession:true})
+    const h=native(f)
+    if(reason==='session_controller_unavailable')delete f.services.sessionController
+    if(reason==='engineer_archived')f.services.workspaceRegistry.archivedSessionIds.push('eng')
+    if(reason==='duplicate_engineer')h.rows.set('other',{sessionId:'other',cwd:'/daily',title:'#3 · 工程'})
+    if(reason==='wrong_engineer'||reason==='occupied_engineer'){
+      h.ws.sessionIds.push('eng')
+      h.rows.set('eng',{sessionId:'eng',cwd:reason==='wrong_engineer'?'/other':'/daily',title:'Other'})
+    }
+    await f.q.wake()
+    const state=await f.call('lead','status')
+    assert.equal(state.wake,reason)
+    assert.equal(state.session_ready,false)
+    assert.equal(h.count(),0)
+    assert.deepEqual(f.messages,[])
+  }
+})
+test('closed port and 503 park the right step, no agent reminders until recovery',async t=>{
+  const {createServer}=await import('node:http')
+  const html='<main>new</main>'
+  let status=503
+  const server=createServer((req,res)=>{
+    assert.equal(req.url,'/page.html')
+    res.writeHead(status,{'Connection':'close'})
+    res.end(html)
+  })
+  const listen=port=>new Promise(resolve=>server.listen(port,'127.0.0.1',resolve))
+  await listen(0)
+  const port=server.address().port
+  await new Promise(resolve=>server.close(resolve))
+  t.after(()=>server.close())
+  const f=fixture(t,{hostSession:true,waitForPage:true,port,readback:[['<main>','</main>']],
+    artifact:createHash('sha256').update(html).digest('hex')})
+  const h=native(f)
+  f.files.set('/daily/site/page.html',html)
+  for(let n=0;n<4;n++)await f.q.wake()
+  assert.equal((await f.call('lead','status')).waiting_for,'service')
+  assert.equal(h.count(),1)
+  await listen(port)
+  await f.q.wake()
+  assert.equal(f.messages.length,0)
+  assert.equal((await f.call('eng','run')).next,'prepare')
+  assert.equal(f.calls.length,0)
+  assert.equal(f.comments.length,0)
+  status=200
+  await f.q.wake()
+  assert.equal(f.messages.length,1)
+  f.fake={status:'waiting_service',phase:'prepare',mutated:false}
+  assert.equal((await f.call('eng','run')).status,'waiting_service')
+  f.fake={}
+  assert.equal((await f.call('eng','run')).next,'review')
+  await f.call('qa','accept',(await f.call('qa','review')).digest)
+  status=503
+  assert.equal((await f.call('eng','run')).next,'publish')
+  assert.equal(f.calls.length,2)
+  status=200
+  f.fake={status:'waiting_service',phase:'publish',mutated:false}
+  const deferred=await f.call('eng','run')
+  assert.equal(deferred.status,'waiting_service')
+  assert.equal(deferred.review,'accept')
+  f.restart()
+  f.fake={}
+  await f.q.wake()
+  assert.equal((await f.call('eng','run')).next,'check_live')
+  status=503
+  assert.equal((await f.call('qa','check_live')).next,'check_live')
+  assert.equal(f.comments.length,0)
+  status=200
+  await f.q.wake()
+  assert.equal((await f.call('qa','check_live')).live,'verified')
+  assert.equal((await f.call('eng','run')).report,10)
+  assert.equal(f.calls.length,4)
+  assert.equal(f.comments.length,1)
+  assert.equal(h.count(),1)
+})
+test('runner cannot retry a potentially mutated page',async t=>{
+  const f=fixture(t)
+  f.fake={status:'waiting_service',phase:'prepare',mutated:true}
+  assert.equal((await f.call('eng','run')).status,'blocked')
+  assert.equal((await f.call('eng','run')).next,null)
+  assert.equal(f.calls.length,1)
+})
+test('only the bound helper may restore an offline page. QA and receipt-only routes get no shell',async t=>{
+  const {createServer}=await import('node:http')
+  let online=false
+  const server=createServer((req,res)=>{
+    res.writeHead(online?200:503,{'Connection':'close'})
+    res.end('fixture')
+  })
+  await new Promise(r=>server.listen(0,'127.0.0.1',r))
+  t.after(()=>server.close())
+  const port=server.address().port
+  const runner=createHash('sha256').update('service').digest('hex')
+  const f=fixture(t,{waitForPage:true,port,readback:[['<a>','</a>']]})
+  Object.assign(f.plan,{serviceRunner:runner})
+  const path='runtime/dsh-governance/services/'+runner+'.py'
+  f.files.set('/daily/'+path,'service')
+  const web=localWeb(f.ctx,{root:'/daily',config:{runner,port,page:'page.html'},python:'python',
+    supervisor:'lead',routing:{routes:{ops:'ops',eng:'dev'},receiptOnlyRoutes:['ops']}})
+  f.opts.web=web
+  f.restart()
+  const calls=[]
+  const execute=f.services.shell.execute
+  let allow=false
+  f.services.shell.execute=async spec=>{
+    if(!spec.command.includes('/services/'))return execute(spec)
+    calls.push(spec.command)
+    if(allow && spec.command.endsWith(' ensure'))online=true
+    return {result:async()=>({exitCode:0,stdout:{text:JSON.stringify(
+      {status:online?'started':'blocked',reason:'stop_service',port})}})}
+  }
+  await f.q.wake()
+  assert.match(f.messages.at(-1)[1],/restore_web/)
+  assert.equal(calls.length,0)
+  const paused=await f.call('eng','run')
+  assert.equal(paused.service_restore.reason,'stop_service')
+  assert.equal(f.calls.length,0)
+  for(let i=0;i<3;i++)await f.q.wake()
+  assert.equal(f.messages.length,1)
+  assert.deepEqual(calls,['python -I -B -X utf8 '+path+' ensure'])
+  f.agents.set('ops',{session:{id:'ops',cwd:'/daily'}})
+  const call=(id,action)=>web.tool.execute({action},{agent:f.agents.get(id),signal:new AbortController().signal})
+  for(const id of ['ops','qa','worker','eng'])await assert.rejects(call(id,'ensure'),/web_role_denied/)
+  await assert.rejects(call('lead','shell'),/invalid_web_action/)
+  f.files.set('/daily/'+path,'tampered')
+  await assert.rejects(call('lead','ensure'),/changed_web_helper/)
+  f.files.set('/daily/'+path,'service')
+  allow=true
+  assert.equal((await call('lead','ensure')).status,'started')
+  await f.q.wake()
+  assert.equal((await f.call('eng','run')).next,'review')
+  assert.equal(f.calls.length,1)
+  assert.equal(calls.length,2)
+})
+test('successful native recovery continues the same delivery without a second prompt',async t=>{
+  const {createServer}=await import('node:http')
+  let online=false
+  const server=createServer((_,res)=>{res.writeHead(online?200:503);res.end('fixture')})
+  await new Promise(r=>server.listen(0,'127.0.0.1',r))
+  t.after(()=>server.close())
+  const port=server.address().port
+  const f=fixture(t,{waitForPage:true,port,readback:[['<a>','</a>']]})
+  f.plan.serviceRunner='a'.repeat(64)
+  f.opts.web={runner:f.plan.serviceRunner,port,page:'page.html',ensure:async exec=>{
+    assert.equal(exec.agent.session.id,'eng')
+    online=true
+    return {status:'started',port}
+  }}
+  f.restart()
+  f.change=true
+  await assert.rejects(f.call('eng','run'),/changed/)
+  assert.equal(online,false)
+  f.change=false
+  assert.equal((await f.call('eng','run')).status,'prepared')
+  assert.equal(online,true)
+  assert.equal(f.calls.length,1)
 })
