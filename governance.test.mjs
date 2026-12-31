@@ -60,7 +60,7 @@ function fixture({ files = new Map(), decision = 'allowed-once', mode = 'workspa
     async writeText(path, body, intent, signal, policy) {
       signal.throwIfAborted()
       assert.equal(policy.mode, 'workspace-write')
-      assert.ok(path.startsWith('/workspace/runtime/dsh-governance/requests/') || path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
+      assert.ok(path.startsWith('/workspace/checks/issue-') || path.startsWith('/workspace/runtime/dsh-governance/requests/') || path === '/workspace/runtime/dsh-governance/issue-slot.json' || path.startsWith('/workspace/runtime/dsh-governance/tasks/') || path.startsWith('/workspace/runtime/image_runs/'))
       const old = files.get(path)
       if (intent.kind === 'createIfAbsent') assert.equal(old, undefined)
       else if (old?.version !== intent.version) throw new Error('FS_STALE_VERSION')
@@ -3864,4 +3864,130 @@ test('a new assistant identity cannot inherit queued notices for a different rec
   q.listeners.get('agent/created')({agent:replacement})
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(q.notifications.length,0)
+})
+
+async function generalFixture(t) {
+  const q=await ordinaryFixture(t)
+  q.settings.githubQueue.generalIntake=true
+  q.issue.title='图片详情拖动和平移'
+  q.issue.body='需求原文\n'+('看原图，保留评分。\n'.repeat(2500))+'echo BAD'
+  q.issue.labels=[{name:'ui'}]
+  apply(q.ctx,q.settings)
+  return q
+}
+
+test('ordinary unclassified discussion is read once as evidence, no shell, no auto-close',async t=>{
+  const q=await generalFixture(t)
+  q.addComment('保留评分和原索引')
+  q.issue.comments=1
+  assert.equal((await q.run('policy','source')).managed.general_intake,true)
+  const {task}=await q.poll()
+  assert.equal(task.github.job.brief,true)
+  assert.doesNotMatch(JSON.stringify(task),/echo BAD/)
+  await assert.rejects(q.run('operate','target',{revision:1}))
+  await assert.rejects(q.run('run_job','target',{revision:1,edits:[]}))
+  const {result,revision}=await q.run('run_job','target',{revision:1})
+  const [source]=Object.keys(result.materials)
+  const data=q.files.get('/workspace/'+source).body
+  assert.ok(data.includes(q.issue.body) && data.includes('保留评分和原索引'))
+  assert.deepEqual(q.runs,[])
+  const evidence=[{path:result.path,line:1,excerpt:q.files.get('/workspace/'+result.path).body.split('\n')[0]}]
+  const submit=()=>q.runTool('workspace_task',{action:'update',task_id:task.task_id,revision,
+    progress:'放大后拖动，返回应保留评分，待实现。',next:'交开发',stage:'ready_for_review',
+    checkpoint:{scope:task.subject,observation:'已核需求',continuation:'criterion_checked',criterion_result:'met',evidence}},{from:'target'})
+  await assert.rejects(submit(),/源码或材料/)
+  evidence.push({path:source,line:3,excerpt:'需求原文'})
+  await submit()
+  assert.equal((await q.run('review_next','qa')).status,'review')
+  await q.run('accept','qa',{revision:3,note:'核对原单'})
+  assert.equal((await q.run('publish','qa',{revision:4})).status,'assessed')
+  assert.match(q.comments.at(-1).body,/需求分析已复核/)
+  assert.doesNotMatch(q.comments.at(-1).body,/建议关闭|echo BAD/)
+  assert.equal((await q.poll()).status,'idle')
+  assert.deepEqual(q.api.closed,[])
+})
+test('long registered issue still runs the exact original check with its full body available',async t=>{
+  const q=await generalFixture(t)
+  q.issue.title='长任务监控开关'
+  const {task}=await q.poll()
+  assert.equal(task.github.job.name,'demo')
+  const {result}=await q.run('run_job','target',{revision:1})
+  assert.ok(q.files.get('/workspace/'+result.issue_text.path).body.includes(q.issue.body))
+  assert.equal(q.runs.length,1)
+  assert.doesNotMatch(JSON.stringify(q.runs),/echo BAD/)
+})
+test('an ambiguous title or a title alone can be read without matching an executable',async t=>{
+  const q=await generalFixture(t)
+  q.issue.title='长任务监控开关'
+  q.policy.intake.rules.push({job:'demo',titles:['监控']})
+  q.savePolicy()
+  assert.equal((await q.run('preview','source')).approval.job.brief,true)
+  q.policy.intake.rules=[]
+  q.savePolicy()
+  q.issue.body=null
+  assert.equal((await q.poll()).task.github.job.brief,true)
+})
+test('generic intake never takes a paused, claimed, disabled or untrusted job',async t=>{
+  const q=await generalFixture(t)
+  for(const c of ['/dsh pause','<!-- dsh-claim:existing -->','<!-- dsh-workspace:existing -->']) {
+    q.addComment(c)
+    assert.equal((await q.poll()).status,'idle')
+    q.comments.length=0
+  }
+  const prior={...q.issue}
+  for (const overrides of [{user:{id:102}},{assignees:[{id:2}]},{pull_request:{}},{locked:true},
+    {labels:[{name:'dsh:working'}]},{labels:[{name:'blocked'}]},{state:'closed'}]) {
+    Object.assign(q.issue,overrides)
+    assert.equal((await q.poll()).status,'idle',JSON.stringify(overrides))
+    for (const key of Object.keys(overrides)) delete q.issue[key]
+    Object.assign(q.issue,prior)
+  }
+  q.issue.title='长任务监控开关'
+  q.policy.jobs.demo.enabled=false
+  q.savePolicy()
+  assert.equal((await q.poll()).status,'idle')
+  q.policy.intake.enabled=false
+  q.issue.title='别的单'
+  q.savePolicy()
+  assert.equal((await q.poll()).status,'idle')
+  assert.equal(q.api.posts,0)
+})
+test('changed discussion after claim cannot be passed off as the original evidence',async t=>{
+  const q=await generalFixture(t)
+  await q.poll()
+  q.addComment('改变目标')
+  await assert.rejects(q.run('run_job','target',{revision:1}))
+  assert.equal((await q.poll()).reason,'assessment_changed')
+  assert.equal(q.runs.length,0)
+})
+
+for (const state of ['empty','candidate','paused','occupied']) test('one wake check at activation · '+state,async t=>{
+  const q=await generalFixture(t)
+  if(state==='empty') q.issue.state='closed'
+  if(state==='paused') q.addComment('/dsh pause')
+  const worker=q.agents.get('target')
+  if(state==='occupied') worker.status='running'
+  const wakes=[]
+  worker.followup=async m=>wakes.push(m)
+  q.settings.githubQueue.inboxWake=true
+  q.ctx.effect=fn=>t.after(fn())
+  apply(q.ctx,q.settings)
+  for(let n=0;n<25;n++) {
+    const status=(await q.run('policy','source')).inbox_runtime
+    if (state==='occupied' || ['queued','no_ready_card'].includes(status?.worker_wake)) break
+    await new Promise(r=>setTimeout(r,5))
+  }
+  assert.equal(wakes.length,state==='candidate'?1:0)
+  if (state==='empty') assert.equal((await q.run('policy','source')).inbox_runtime.worker_wake,'no_ready_card')
+  assert.equal(q.api.posts,0)
+  assert.equal(q.runs.length,0)
+})
+test('schedule proposal preserves the operator interval without installing a timer',async t=>{
+  const q=await pilotFixture(t)
+  const save=livePolicy(q)
+  t.after(()=>rmSync(q.config.policyFile,{force:true}))
+  save({workers:['target'],pollMinutes:1})
+  const plan=await q.run('schedule_plan','target')
+  assert.equal(plan.status,'plan_only')
+  assert.match(plan.args.rrule,/INTERVAL=1;/)
 })

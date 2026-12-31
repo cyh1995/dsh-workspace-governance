@@ -50,25 +50,35 @@ export function backlogMatches(pin, comments, actor, task) {
     c.body?.startsWith(i === 0 ? '<!-- dsh-claim:' + task + ' -->' : '<!-- dsh-workspace:' + task + ':'))
 }
 
-export function intakeJob(policy, issue, approvers) {
+// Reserved internal name, never a valid operator or GitHub job identifier.
+export const BRIEF = '@issue'
+export function generalEnabled(p, config) {
+  return config.generalIntake === true && p.enabled === true && p.intake?.enabled === true &&
+    Number.isSafeInteger(p.intake.fromIssue) && p.intake.fromIssue > 0
+}
+
+export function intakeJob(policy, issue, approvers, config={}) {
   const rules = intakeRules(policy)
-  if (!rules.length || !Number.isSafeInteger(issue.number) ||
+  const general = generalEnabled(policy,config)
+  if ((!general && !rules.length) || !Number.isSafeInteger(issue.number) ||
       !approvers.includes(issue.user?.id) || issue.state !== 'open' || issue.pull_request || issue.locked ||
       !Array.isArray(issue.assignees) || issue.assignees.length || !Array.isArray(issue.labels) ||
-      issue.labels.some(l => !['bug','enhancement'].includes(l?.name)) ||
-      typeof issue.title !== 'string' || !issue.title.trim() || issue.title.length > 220 ||
-      /^\s*\[job:/iu.test(issue.title) || typeof issue.body !== 'string' || !issue.body.trim() ||
-      // For selected old discussions only the hash is used. The worker sees
-      // the short reviewed question, never the long original body.
-      Buffer.byteLength(JSON.stringify(issue.body)) > (issue.number < policy.intake.fromIssue ? 65536 : 4096)) return
+      issue.labels.some(l => typeof l?.name !== 'string' ||
+        (general && issue.number >= policy.intake.fromIssue ?
+          /^(?:dsh:|blocked$|paused$|on hold$|暂停$|已暂停$)/iu.test(l.name) || l.name === config.issueLabel :
+          !['bug','enhancement'].includes(l.name))) ||
+      typeof issue.title !== 'string' || !issue.title.trim() || /^\s*\[job:/iu.test(issue.title) ||
+      !(typeof issue.body === 'string' || (general && issue.body === null))) return
   if (issue.number < policy.intake.fromIssue) {
     const pin = backlogItems(policy).find(r => r.issue === issue.number)
     if (pin?.version === 'sha256:' + hash([policy.repository,issue.number,issue.title,issue.body])) return pin.job
     return
   }
+  // Moving the start point must not reinterpret an already pinned discussion.
+  if (policy.backlog?.items?.some?.(r=>r?.issue===issue.number)) return
   const title = issue.title.normalize('NFKC').toLowerCase()
   const matches = rules.filter(r => r.titles.some(t => title.includes(t.normalize('NFKC').toLowerCase())))
-  if (matches.length !== 1) return
+  if (matches.length !== 1 || !issue.body?.trim()) return general ? BRIEF : undefined
   const name = matches[0].job
   return policy.jobs[name].enabled === true ? name : undefined
 }

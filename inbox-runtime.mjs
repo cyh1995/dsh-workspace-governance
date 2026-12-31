@@ -27,7 +27,7 @@ export function reviewStage(r, worker, reviewer) {
   return pub ? 'check_publication' : 'awaiting_publish'
 }
 
-export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineering, state, policy, lastPoll, canContinue, supervisor, recoverNotices }) {
+export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineering, state, policy, lastPoll, canContinue, probe, supervisor, recoverNotices }) {
   const visible = id => engineering && id === reviewer ? [...VISIBLE,'workspace_engineering'] : VISIBLE
   const roles = new Map([[worker, 'worker'], [reviewer, 'qa']])
   const attached = new Map()
@@ -54,6 +54,11 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
     } catch { /* Unsupported hosts keep the execution guard. */ }
     attached.set(agent, release)
     // Finish host registration first. Never hold session creation on I/O.
+    if (wake && id === worker && probe) setImmediate(async () => {
+      try {
+        if (available(agent) && !timer && lastPoll() === undefined) probeOnce(await check(agent,lifetime.signal))
+      } catch { /* Normal schedules remain the fallback. */ }
+    })
     if (wake && id === reviewer) setImmediate(() => { void recover(agent) })
   }
   function detach(agent) {
@@ -164,6 +169,14 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
     catch { /* A committed handoff must never become a failed tool call. */ }
   }
 
+  // Check once after activation or a handoff. An empty inbox never starts a turn
+  // and never schedules another scan here.
+  function probeOnce(slot) {
+    if (!probe || slot.active.length || !available(live(worker))) return
+    const due = (slot.lastAccepted || 0) + policy().cooldownMinutes * 60000
+    cooldown({reason:'cooldown',probe:true,next_eligible:new Date(Math.max(due,Date.now())).toISOString()})
+  }
+
   // A cooldown result or a published review can arm one timer. A poll supersedes
   // this timer. Recheck the file policy, throttle, slots and real cooldown.
   function cooldown(result) {
@@ -181,6 +194,10 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
         try {
           const agent = live(worker)
           if (!enabled(agent) || !agent.followup || agent.status === 'running') return
+          if (result.probe && !await probe(agent,AbortSignal.any([lifetime.signal,AbortSignal.timeout(15000)]))) {
+            if (timer === scheduled) { timer = undefined; last.worker_wake = 'no_ready_card' }
+            return
+          }
           if (result.backlog_after && !await canContinue(agent,
               AbortSignal.any([lifetime.signal,AbortSignal.timeout(15000)]),result.backlog_after)) return
           const { active, lastAccepted } = await check(agent, lifetime.signal)
@@ -252,5 +269,5 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
       agent.steer(message(QA))
     } catch { if (row) row.recovery_failed = true }
   })
-  return { role, attachExisting, submitted, checking, cooldown, summary }
+  return { role, attachExisting, submitted, checking, cooldown, probeOnce, summary }
 }
