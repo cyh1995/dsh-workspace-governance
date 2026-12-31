@@ -3991,3 +3991,188 @@ test('schedule proposal preserves the operator interval without installing a tim
   assert.equal(plan.status,'plan_only')
   assert.match(plan.args.rrule,/INTERVAL=1;/)
 })
+
+async function immediateInbox(t, ordinary = false) {
+  const q = ordinary ? await generalFixture(t) : await recommendedIssue(t)
+  const worker = q.agents.get('target')
+  const hints = []
+  worker.followup = msg => hints.push(msg)
+  q.settings.githubQueue.inboxWake = true
+  q.save({workers:['target']})
+  if (!ordinary) q.api.list = [q.issue,q.api.second]
+  apply(q.ctx,q.settings)
+  const events = []
+  q.agents.get('source').session.snapshotEvents = () => events
+  const user = (kind='user') => events.push({type:'user/message',seq:events.length+1,time:Date.now(),
+    data:{source:{kind},content:[{type:'text',text:'别等了，接着干下一件。'}]}})
+  const next = (from='source') => q.runTool('workspace_issue_queue',{action:'next_now'},{from})
+  const enter = (message=hints.at(-1),turn=8) =>
+    q.listeners.get('agent/inbox/claimed')({agent:worker,message,turn})
+  const end = (turn=8) => q.listeners.get('session/event')(worker.session,{type:'turn/end',data:{turn}})
+  const status = async () => (await q.run('policy','source')).inbox_runtime.immediate
+  return {...q,worker,hints,user,next,enter,end,status}
+}
+
+test('next_now bypasses both waits for one real worker poll, keeps independent QA and restores cooldown', async t=>{
+  const q = await immediateInbox(t)
+  assert.match(q.sections.at(-1).text({session:q.agents.get('source').session}),/next_now/)
+  assert.equal((await q.run('poll')).reason,'cooldown')
+  assert.equal((await q.run('poll')).reason,'poll_throttled')
+  q.user()
+  const [wake,again] = await Promise.all([q.next(),q.next()])
+  assert.equal(wake.status,'queued')
+  assert.equal(wake.issue,53)
+  assert.equal(again.reason,'already_requested')
+  assert.equal(q.hints.length,1)
+  assert.match(q.hints[0].content[0].text,/workspace_issue_queue poll/)
+  assert.equal(q.api.posts,2)
+  assert.equal((await q.status()).status,'queued')
+  q.user()
+  assert.equal((await q.next()).reason,'wake_pending')
+  q.enter({...q.hints[0],id:'different'},7)
+  assert.equal((await q.run('poll')).reason,'poll_throttled')
+  q.end(7)
+  q.enter()
+  const result = await q.run('poll')
+  assert.equal(result.status,'claimed')
+  assert.equal(result.task.assignment.owner_session,'target')
+  assert.equal(result.task.github.issue_number,53)
+  assert.equal(result.task.github.trigger,'next_now')
+  assert.equal((await q.status()).receipt,result.receipt)
+  assert.equal((await q.run('poll')).reason,'poll_throttled')
+  assert.equal(q.api.posts,3)
+  q.end()
+  q.user()
+  assert.equal((await q.next()).reason,'workspace_busy')
+  await q.submit(result.task)
+  q.user()
+  assert.equal((await q.next()).stage,'ready_for_review')
+  await q.run('accept','qa',{issue:53,revision:2,note:'Checked'})
+  await q.run('publish','qa',{issue:53,revision:3})
+  assert.equal((await q.poll()).reason,'cooldown')
+  assert.deepEqual(q.api.closed,[])
+  assert.equal(q.hints.length,1)
+})
+
+test('next_now is a direct main-session intent, never an idle, paused or busy worker override', async t=>{
+  const q = await immediateInbox(t)
+  await assert.rejects(q.next('target'),/主对话/)
+  await assert.rejects(q.next('qa'),/主对话/)
+  for (const kind of ['schedule','plugin:other','agent']) {
+    q.user(kind)
+    await assert.rejects(q.next(),/用户直接/)
+  }
+  q.user()
+  q.save({workers:['target'],maxActive:0})
+  assert.equal((await q.next()).reason,'paused')
+  q.save({workers:['target']})
+  q.user()
+  q.worker.status='running'
+  assert.equal((await q.next()).reason,'worker_unavailable')
+  q.worker.status='idle'
+  q.api.list=[q.issue]
+  q.user()
+  assert.equal((await q.next()).reason,'no_ready_card')
+  q.api.list=[q.api.second]
+  assert.equal((await q.next()).reason,'already_requested')
+  assert.equal(q.hints.length,0)
+  assert.equal((await q.run('poll')).reason,'cooldown')
+})
+
+test('next_now expires on changed candidate, pause, interruption or a missed turn', async t=>{
+  const q = await immediateInbox(t)
+  assert.equal((await q.run('poll')).reason,'cooldown')
+  for (const reason of ['interrupted','poll_missed','paused','candidate_changed']) {
+    q.user()
+    assert.equal((await q.next()).status,'queued')
+    q.enter()
+    if (reason==='interrupted') q.enter({source:{kind:'user'}})
+    if (reason==='paused') q.save({workers:['target'],maxActive:0})
+    if (reason==='candidate_changed') q.api.secondComments.push({...q.api.secondComments[0],id:44,body:'/dsh pause'})
+    if (!['interrupted','poll_missed'].includes(reason)) assert.equal((await q.run('poll')).reason,reason)
+    q.end()
+    assert.equal((await q.status()).reason,reason)
+    q.save({workers:['target']})
+    assert.equal((await q.run('poll')).reason,'poll_throttled')
+  }
+  assert.equal(q.api.posts,2)
+})
+
+test('next_now takes the same general issue path without forwarding user data or approval to worker', async t=>{
+  const q = await immediateInbox(t,true)
+  q.user()
+  assert.equal((await q.next()).status,'queued')
+  assert.doesNotMatch(JSON.stringify(q.hints),/echo BAD|别等了/)
+  q.enter()
+  const claimed = await q.run('poll')
+  assert.equal(claimed.status,'claimed')
+  assert.equal(claimed.task.github.job.brief,true)
+  assert.equal((await q.run('run_job','target',{revision:1})).status,'completed')
+  assert.deepEqual(q.runs,[])
+  assert.equal(q.api.posts,1)
+})
+
+test('next_now only applies to the matching delivery, never after expiry or reload', async t=>{
+  const q = await immediateInbox(t)
+  q.user()
+  assert.equal((await q.next()).status,'queued')
+  assert.equal((await q.poll()).reason,'cooldown')
+  assert.equal((await q.status()).reason,'wake_expired')
+  q.enter()
+  assert.equal((await q.run('poll')).reason,'poll_throttled')
+  q.end()
+  q.user()
+  assert.equal((await q.next()).status,'queued')
+  apply(q.ctx,q.settings)
+  q.enter()
+  assert.equal((await q.run('poll')).reason,'cooldown')
+  assert.equal(q.api.posts,2)
+})
+
+test('next_now rechecks the slot even when a replacement contains the same previous task', async t=>{
+  const q = await immediateInbox(t)
+  q.user()
+  q.api.unapproved=true
+  q.api.list=[...Array.from({length:5},(_,i)=>({...q.issue,number:60+i})),q.api.second]
+  const wake = await q.next()
+  assert.equal(wake.issue,53)
+  const path = 'runtime/dsh-governance/issue-slot.json'
+  q.put(path,JSON.parse(q.files.get('/workspace/'+path).body))
+  q.enter()
+  assert.equal((await q.run('poll')).reason,'slot_changed')
+  assert.equal(q.api.posts,2)
+})
+
+test('next_now handles unavailable receivers, changed input and uncertain delivery without retries', async t=>{
+  const q = await immediateInbox(t)
+  q.user()
+  q.agents.delete('target')
+  assert.equal((await q.next()).reason,'worker_offline')
+  q.user()
+  q.services.sessionController={resolveAgent:async id=>{
+    q.agents.set(id,q.worker)
+    q.user()
+    return {agent:q.worker}
+  }}
+  assert.equal((await q.next()).reason,'input_changed')
+  assert.equal(q.hints.length,0)
+  q.worker.followup=msg=>{q.hints.push(msg);throw Error('delivery uncertain')}
+  assert.equal((await q.next()).reason,'delivery_uncertain')
+  assert.equal((await q.next()).reason,'already_requested')
+  assert.equal(q.hints.length,1)
+  q.enter()
+  assert.equal((await q.run('poll')).reason,'cooldown')
+  assert.equal(q.api.posts,2)
+})
+
+test('next_now cannot promote a general assessment after its discussion changes', async t=>{
+  const q = await immediateInbox(t,true)
+  q.user()
+  assert.equal((await q.next()).status,'queued')
+  q.addComment('New requirement after preflight')
+  q.issue.comments=1
+  q.enter()
+  assert.equal((await q.run('poll')).reason,'candidate_changed')
+  assert.equal(q.api.posts,0)
+  assert.deepEqual(q.runs,[])
+})

@@ -385,17 +385,18 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     }
     return { active, records, lastAccepted, lastCompleted, target, stat }
   }
-  async function reserve(files, task, exec, id, snapshot) {
+  async function reserve(files, task, exec, id, snapshot, ticket) {
     const { signal } = exec
     const { active, records, lastAccepted, lastCompleted, target, stat } = await readSlots(files, exec)
     const policy = readPolicy()
     if (!policy.workers.includes(id)) return 'dispatch_only'
     if (!policy.maxActive) return 'paused'
+    if (ticket && (active.length || stat?.version !== ticket.slot)) return 'slot_changed'
     if (records.some(r => r.assignment.owner_session === id)) return 'workspace_busy'
     if (active.includes(task)) return
     if (active.length !== records.length) return 'workspace_busy'
     if (active.length >= policy.maxActive) return 'workspace_busy'
-    if (Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) {
+    if (!ticket && Date.now() < lastAccepted + policy.cooldownMinutes * 60_000) {
       const pair = snapshot?.plan.backlog && jobs?.continuation(lastCompleted)
       if (!pair || pair.key !== snapshot.approval.job?.batch ||
           Date.now() < lastAccepted + pair.minutes * 60000) return 'cooldown'
@@ -412,7 +413,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       throw error
     }
   }
-  async function claim(files, id, exec, snapshot) {
+  async function claim(files, id, exec, snapshot, ticket) {
     const { plan, approval } = snapshot
     const number = plan.issue_number
     if (!onRoute(id, plan.route)) throw new Error('当前执行会话不负责此线路。')
@@ -426,7 +427,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     if (plan.assessment && !availableDiscussion(snapshot)) return { status:'idle', reason:'already_discussed' }
     if (inbox && claimComments(snapshot).length) throw new Error('原卡已有领取记录，先查原宿主。')
     const task_id = taskId(repository, number)
-    const reason = await reserve(files, task_id, exec, id, snapshot)
+    const reason = await reserve(files, task_id, exec, id, snapshot, ticket)
     if (reason) return { status: 'idle', reason }
     const now = new Date().toISOString()
     const record = {
@@ -440,6 +441,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         ...(receiptOnly ? { accepted_receipt_only: true } : {}),
         ...(paired ? { pair_key: pairKey } : {}),
         ...(inbox ? { read_only_inbox: true } : {}),
+        ...(ticket ? { trigger:'next_now' } : {}),
         ...(approval.job ? { job: approval.job } : {}),
         ...(approval.comment_id !== undefined ? { approval_comment_id: approval.comment_id } : {}),
         approved_by: approval.actor },
@@ -761,6 +763,16 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       if (!wait) return waiting()
       if (Date.now() < Date.parse(wait.next_eligible)) return wait
     }
+    const pick = await selectNext(files,id,exec,slot,{standardDue,waiting})
+    return pick.status === 'candidate' ? startPick(files,id,exec,pick) : pick
+  }
+  // Shared ordering and eligibility. A main-session request only selects,
+  // never reserves a slot, creates a task or writes a claim to GitHub.
+  async function selectNext(files,id,exec,slot,schedule) {
+    const {signal} = exec
+    const {active,records} = slot
+    const pick = (snapshot, prior) => ({status:'candidate', snapshot, prior})
+    const cooling = () => schedule && Date.now() < schedule.standardDue
     const candidates = []
     const cards = await client.issues(issueLabel, signal)
     if (jobs) cards.push(...await client.issues(JOB_LABEL, signal))
@@ -777,35 +789,73 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
                prior.stage === 'in_progress' && prior.assignment.owner_session === id) {
         const snapshot = await inspect(issue.number, signal)
         requireReady(prior, snapshot)
-        const reason = await reserve(files, prior.task_id, exec, id)
-        if (reason) return { status:'idle', reason }
-        inboxTask = prior.task_id
-        return { status:'resume', task:prior }
+        return pick(snapshot,prior)
       }
     }
-    // Rotate past unapproved cards, bounding expensive detail/comment reads per wake.
+    // Only scheduled scans rotate and cap reads. An explicit request should not
+    // report an empty queue simply because the first five cards are paused.
     const start = (cursor.get(id) ?? 0) % (candidates.length || 1)
-    const budget = Math.min(5, candidates.length)
+    const budget = schedule ? Math.min(5, candidates.length) : candidates.length
     for (let i = 0; i < budget; i++) {
       const plan = candidates[(start + i) % candidates.length]
       const snapshot = await inspect(plan.issue_number, signal, { skipInvalid: true })
       if (!snapshot || snapshot.approval.state !== 'ready' || snapshot.plan.revision !== plan.revision) continue
-      if (Date.now() < standardDue) return waiting()
-      cursor.delete(id)
-      return claim(files, id, exec, snapshot)
+      if (cooling()) return schedule.waiting()
+      if (!schedule && claimComments(snapshot).length) continue
+      if (schedule) cursor.delete(id)
+      return pick(snapshot)
     }
-    cursor.set(id, candidates.length > budget ? (start + budget) % candidates.length : 0)
+    if (schedule) cursor.set(id, candidates.length > budget ? (start + budget) % candidates.length : 0)
     // Explicit work gets first choice. Only consider unowned fresh issues on idle ticks.
     const fresh = await freshIssue(files,signal)
-    if (fresh) return Date.now() < standardDue ? waiting() : claim(files,id,exec,fresh)
+    if (fresh) return cooling() ? schedule.waiting() : pick(fresh)
     for (const pin of jobs?.backlog() ?? []) {
       if (await existing(files,pin.issue,signal)) continue
       const live = await backlogSnapshot(pin,signal)
       if (live?.approval.state === 'ready' && live.comments.length === pin.comments) {
-        return claim(files,id,exec,live)
+        return pick(live)
       }
     }
     return { status: 'idle', reason: 'no_ready_card', checked: budget }
+  }
+  async function startPick(files,id,exec,{snapshot,prior},ticket) {
+    if (!prior) return claim(files,id,exec,snapshot,ticket)
+    const reason = await reserve(files,prior.task_id,exec,id,undefined,ticket)
+    if (reason) return {status:'idle',reason}
+    inboxTask = prior.task_id
+    return {status:'resume',task:prior}
+  }
+  function ticketIdentity({plan,approval,actor}) {
+    return sha(JSON.stringify([plan,approval,actor.id]))
+  }
+  async function previewNow(exec,policy) {
+    if (!policy.workers.includes(worker)) return {status:'idle',reason:'dispatch_only'}
+    if (!policy.maxActive) return {status:'idle',reason:'paused'}
+    assertCloseActive()
+    const files = await workspaceFiles(ctx,workspaceRoot,exec,supervisorPreviewRoot)
+    const slot = await readSlots(files,exec)
+    if (slot.active.length) {
+      const current = slot.records[0]
+      return definedFields({status:'idle',reason:current ? 'workspace_busy' : 'missing_reserved_record',
+        issue:current?.github?.issue_number,stage:current?.stage})
+    }
+    const pick = await selectNext(files,worker,exec,slot)
+    if (pick.status !== 'candidate') return pick
+    return {status:'candidate',ticket:{issue:pick.snapshot.plan.issue_number, slot:slot.stat?.version,
+      identity:ticketIdentity(pick.snapshot), prior:pick.prior?.revision}}
+  }
+  // Only the actual worker, in the turn that consumed the one-shot reminder.
+  // A changed ticket expires instead of silently accelerating a different card.
+  async function claimNow(files,id,exec,ticket) {
+    const snapshot = await inspect(ticket.issue,exec.signal,{skipInvalid:true})
+    if (!snapshot || snapshot.approval.state !== 'ready' || ticket.identity !== ticketIdentity(snapshot))
+      return {status:'idle',reason:'candidate_changed'}
+    const prior = (await existing(files,ticket.issue,exec.signal))?.record
+    if (prior?.revision !== ticket.prior || (prior && (!prior.github?.job?.approvedAt ||
+        prior.stage !== 'in_progress' || prior.assignment.owner_session !== id)))
+      return {status:'idle',reason:'candidate_changed'}
+    requireReady(prior,snapshot)
+    return startPick(files,id,exec,{snapshot,prior},ticket)
   }
   async function freshIssue(files, signal) {
     const eligible = jobs?.shortlist()
@@ -903,11 +953,12 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       return readSlots(files, exec)
     },
   }) : undefined
+  const immediate = !!runtime && autoScan && config.inboxWake === true
   const tool = jsonTool({
     name: 'workspace_issue_queue',
-    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 写回验收回执。助理按上下文判断用户是否同意关闭具体工单，确认同意才用 close 并传 user_approved=true。禁止让用户复述编号或口令。',
+    description: '读取、按路线领取已授权 GitHub 工作单，恢复本地任务，review_next 查看待验任务，schedule_plan 只生成计划。publish 写回验收回执。助理按上下文判断用户是否同意关闭具体工单，确认同意才用 close 并传 user_approved=true。禁止让用户复述编号或口令。' + (immediate ? '主对话用户明确要现在接下一单时，助理只调用一次 next_now，无需参数。queued 只表示提醒已送入队列，查 policy.inbox_runtime.immediate 核实领取。' : ''),
     properties: {
-      action: { type: 'string', enum: [...ACTIONS, ...(reviewedPublication ? ['decisions','close','reconcile'] : []), ...(jobs ? ['run_job','operate','approve_job'] : [])] },
+      action: { type: 'string', enum: [...ACTIONS, ...(immediate ? ['next_now'] : []), ...(reviewedPublication ? ['decisions','close','reconcile'] : []), ...(jobs ? ['run_job','operate','approve_job'] : [])] },
       ...(jobs ? { edits: { type: 'array', maxItems: 6, items: { type: 'object', properties: {
         path: { type: 'string' }, before: { type: 'string' }, after: { type: 'string' },
       }, required: ['path','before','after'], additionalProperties: false } } } : {}),
@@ -924,6 +975,13 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
           (id === worker && args.action === 'poll')) runtime?.checking(exec)
       const policy = ['schedule_plan', 'policy', 'poll', 'claim', 'list'].includes(args.action) ? readPolicy() : null
       const eligible = policy?.workers.includes(id)
+      if (args.action === 'next_now') {
+        if (!immediate || id !== supervisorSession) throw new Error('仅启用固定接单唤醒的主对话可以立即接单。')
+        const input = currentUserInput(exec.agent.session)
+        if (!input) throw new Error('立即领单需要本轮用户直接提出。')
+        return runtime.nextNow(input,exec.signal,() => previewNow(exec,readPolicy()),
+          () => caller(exec) === supervisorSession && isDeepStrictEqual(input,currentUserInput(exec.agent.session)))
+      }
       if (args.action === 'drill_status') {
         if (!localDrill) throw new Error('未开启本地演练。')
         return client.status()
@@ -938,6 +996,28 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       }
       if (args.action === 'policy') {
         return { ...policy, ...(runtime ? { inbox_runtime: runtime.summary(id === supervisorSession) } : {}), ...(jobs ? { managed: jobs.status(), ...activity } : {}), simulation: localDrill, write_back: inbox ? 'visible_receipt_recommend' : paired ? 'paired_receipt_recommend' : receiptOnly ? 'accepted_receipt_only' : writeBack ? 'status' : 'off', scan: inbox ? 'read_only_inbox' : pilot ? 'pilot' : autoScan ? 'queue' : 'off', can_review: id === reviewerSession, dynamic: config.policyFile !== undefined, can_auto_claim: eligible && policy.maxActive > 0 }
+      }
+      if (immediate && args.action === 'poll' && id === worker) {
+        const request = runtime.takeNow(exec.agent)
+        if (request) {
+          try {
+            const result = await observe('last_poll',async () => {
+              if (!eligible || !policy.maxActive) return {status:'idle',reason:eligible ? 'paused' : 'dispatch_only'}
+              assertCloseActive()
+              const files = await workspaceFiles(ctx,workspaceRoot,exec)
+              return claimNow(files,id,exec,request.ticket)
+            })
+            if (['claimed','resume'].includes(result.status)) {
+              recentPolls.set(id,Date.now())
+              runtime.cooldown(result)
+            }
+            request.finish(result)
+            return result
+          } catch (error) {
+            request.finish({status:'error'})
+            throw error
+          }
+        }
       }
       if (['poll', 'claim'].includes(args.action) && id !== supervisorSession) {
         if (!eligible) return { status: 'idle', reason: 'dispatch_only' }

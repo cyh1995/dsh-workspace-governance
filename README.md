@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.7.3
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.7.4
 ```
 
-`v0.7.3` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.7.4` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -41,6 +41,12 @@ dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#
 从宿主之外的终端或服务管理器重启所选 profile，在宿主日志中确认出现 `comfy-workspace-governance: active (prompt)`。用位于该工作区的会话做一次引用核验。任务记录保存在工作区的 `runtime/dsh-governance/tasks/`。引用和回执也以配置的工作区为边界。 [DSH 插件安装与配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
 ## 多会话协作
+
+### 立即领下一单
+
+在主对话说“别等了，接下一单”即可。助理按语义理解，不用报编号或再确认。固定接单会话这一次可以跳过查单间隔和完单冷却。正在做的单不被中断，空队列不留下待执行指令。日常计划与独立验收照旧。
+
+已启用固定收件箱、自动扫描和事件唤醒的工作区升级即可使用。[触发方式和回执](docs/assistant.md#立即领下一单)
 
 ### 工具审批
 

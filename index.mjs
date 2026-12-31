@@ -156,6 +156,7 @@ export function apply(ctx, {
     routing?.notify && '交验、阻塞、等待自动通知主管。仅缺通知或 pending 且主管在线时，由原执行人按当前版本 notify。queued、attempted、unknown 不重投。主管收件 read 原单推进，回执不授权。',
     routing && `固定派单角色：${routing.keys.join('、')}。缺人先查 workspace_task capacity，按已登记权限分工。缺独立验收或发布只暂缓该步，原执行者先交付自测和证据。仅派需分工的已授权工作。新单 start 带 route，旧单查原人或 assign。按回执原样排队投递一次，目标 read 完整原单再用最新 revision 做 claim。离线保留待办，归属不明才问用户。其他消息仍需授权。`,
     queue && "验收会话用 review_next 获取待验单。对照原卡和证据后带当前 revision 和备注 accept 或 return。schedule_plan 只生成参数，不代表已经启用。",
+    githubQueue?.inboxWake && githubQueue?.inboxWorkspaceRoot && githubQueue?.autoScan && '主对话用户要求现在接下一单或跳过这次等待时，按语义调用一次 workspace_issue_queue next_now，只传 action。不用口令、编号或二次确认。询问、设想、否定、定时和转述均不触发。queued 仅表示已通知接单会话，领取以 policy 的 inbox_runtime.immediate 和原单回执为准。空闲无单或忙碌直接交代原因，不重试、不代领、不改计划。',
     queue?.web && '任务需要的已授权非 GPU 本机依赖由执行者自主检查，能安全恢复就恢复并验证后继续，无需逐项请示。看画廊或验收页面直接用 workspace_local_web ensure，健康则复用。只问状态用 status。服从停令和只读要求，不改端口、不杀进程、不拉起计算服务。',
     queue?.engineering && '工程交付查 workspace_engineering status。助理仅汇总，工程和验收各自自动接续，published 及报告编号可证明已交付。不得据此自动关单。',
     githubQueue?.localDrill && '本实例仅供本地模拟。所有卡、标签和写回都在内存中。不得对外报告为真实 GitHub 操作。禁止自行创建定时。',
@@ -188,7 +189,7 @@ export function apply(ctx, {
     return text
   }
   const diagnostics = () => ({
-    plugin_version: '0.7.3', engineering: !!queue?.engineering, local_web: !!queue?.web, mode, image_engine: imageEngine ?? null,
+    plugin_version: '0.7.4', engineering: !!queue?.engineering, local_web: !!queue?.web, mode, image_engine: imageEngine ?? null,
     image_permit: !!permit, notify_supervisor: !!routing?.notify,
     routes: routing?.keys?.slice() ?? [], last_section: lastSection,
     receipt_only_routes: taskRouting?.receiptOnlyRoutes?.slice() ?? [],

@@ -1,3 +1,4 @@
+import { restoreRecipient } from './session-approval.mjs'
 import { randomUUID } from 'node:crypto'
 
 // A tool guard runs after the model has spent a step requesting the tool.
@@ -37,6 +38,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
   const lifetime = new AbortController()
   let timer
   let handoff
+  let immediate, lastRequest, selecting = false
   const live = id => ctx.get('agents')?.get(id)
   const role = session => roles.get(session?.id)
   function attach(agent) {
@@ -63,6 +65,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
   }
   function detach(agent) {
     const release = attached.get(agent)
+    if (immediate?.agent === agent) finishNow(immediate, {status:'idle',reason:'worker_offline'})
     attached.delete(agent)
     try { release?.() } catch { /* Agent scope may have already disposed its layer. */ }
   }
@@ -121,6 +124,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
     } catch { return 'unconfirmed' }
   }
   function summary(details = false) {
+    currentNow()
     return { wake, worker: visibility(worker), qa: visibility(reviewer), ...last,
       ...(details ? { turns: history.map(t => ({ ...t })) } : {}) }
   }
@@ -141,6 +145,63 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
   }
   const keyOf = record => record.task_id + '/' + record.revision
   const available = qa => enabled(qa) && attached.has(qa) && qa.status !== 'running' && qa.followup
+
+  // A human request can accelerate exactly the first poll of this plugin's
+  // followup. Never grant a time window to independent scheduled polls.
+  function finishNow(request, result) {
+    if (request !== immediate) return
+    last.immediate = { at:request.at, issue:request.ticket.issue, status:result.status,
+      ...(result.reason ? { reason:result.reason } : {}), ...(result.receipt ? { receipt:result.receipt } : {}) }
+    immediate = undefined
+  }
+  function currentNow() {
+    if (immediate && !immediate.row && Date.now() >= immediate.expires)
+      finishNow(immediate,{status:'idle',reason:'wake_expired'})
+    return immediate
+  }
+  async function nextNow(input, signal, select, stillCurrent) {
+    const key = JSON.stringify(input)
+    if (lastRequest === key) return {status:'idle',reason:'already_requested'}
+    if (currentNow() || selecting) return {status:'idle',reason:'wake_pending'}
+    lastRequest = key
+    selecting = true
+    try {
+      const pick = await select()
+      if (pick.status !== 'candidate') return pick
+      let agent = live(worker)
+      if (!agent) {
+        try { agent = await restoreRecipient(ctx,worker,signal) }
+        catch {
+          signal.throwIfAborted()
+          return {status:'idle',reason:'worker_offline'}
+        }
+      }
+      signal.throwIfAborted()
+      if (!stillCurrent()) return {status:'idle',reason:'input_changed'}
+      if (!available(agent)) return {status:'idle',reason:'worker_unavailable'}
+      const hint = message('用户要求立即领取下一单。' + POLL)
+      const request = {agent, ticket:pick.ticket, id:hint.id, at:new Date().toISOString(), expires:Date.now()+120000}
+      immediate = request
+      last.immediate = {at:request.at, issue:pick.ticket.issue, status:'queued'}
+      try {
+        await agent.followup(hint)
+      } catch {
+        if (!request.started) finishNow(request,{status:'unknown',reason:'delivery_uncertain'})
+      }
+      return {...last.immediate, worker}
+    } finally {
+      selecting = false
+    }
+  }
+  function takeNow(agent) {
+    const req = currentNow()
+    const row = turns.get(agent.session)
+    if (!req || req.agent !== agent || req.started || !row || req.row !== row || row.interrupted ||
+        row.checks !== 1 || lifetime.signal.aborted) return
+    req.started = true
+    last.immediate.status = 'checking'
+    return {ticket:req.ticket, finish:result => finishNow(req,result)}
+  }
 
   // One local hint per attempted revision. A failed or ambiguous followup
   // is never retried. Being offline before delivery is not an attempt.
@@ -172,7 +233,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
   // Check once after activation or a handoff. An empty inbox never starts a turn
   // and never schedules another scan here.
   function probeOnce(slot) {
-    if (!probe || slot.active.length || !available(live(worker))) return
+    if (selecting || currentNow() || !probe || slot.active.length || !available(live(worker))) return
     const due = (slot.lastAccepted || 0) + policy().cooldownMinutes * 60000
     cooldown({reason:'cooldown',probe:true,next_eligible:new Date(Math.max(due,Date.now())).toISOString()})
   }
@@ -202,7 +263,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
               AbortSignal.any([lifetime.signal,AbortSignal.timeout(15000)]),result.backlog_after)) return
           const { active, lastAccepted } = await check(agent, lifetime.signal)
           const p = policy()
-          if (timer !== scheduled || !enabled(agent) || agent.status === 'running' || active.length || lastPoll() !== poll ||
+          if (timer !== scheduled || selecting || currentNow() || !enabled(agent) || agent.status === 'running' || active.length || lastPoll() !== poll ||
               Date.now() < (poll ?? 0) + p.pollMinutes * 60000 ||
               (!result.backlog_after && Date.now() < lastAccepted + p.cooldownMinutes * 60000)) return
           timer = undefined
@@ -222,12 +283,16 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
     const kind = input.source?.kind
     const scheduled = kind === 'schedule' && input.content?.some(b =>
       b.type === 'text' && b.text.includes('workspace_issue_queue ' + (session.id === reviewer ? 'review_next' : 'poll')))
+    const request = currentNow()
+    const matches = request?.agent === agent && !request.row && kind === SOURCE && input.id === request.id
     const source = scheduled ? 'schedule' : kind === SOURCE ? 'queue' : 'other'
     if (prior?.turn === turn) {
       if (source === 'other') prior.interrupted = true
+      if (matches && !prior.interrupted && !prior.checks && prior.source !== 'other') request.row = prior
       return
     }
     const row = { turn, role: role(session), source, start: Date.now(), nudges: 0, compression_calls: 0, checks: 0 }
+    if (matches) request.row = row
     turns.set(session, row)
     history.push(row)
     if (history.length > 6) history.shift()
@@ -244,6 +309,8 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
         if (!row.checks) row.missed = true
         if (row.role === 'qa') last.qa_missed = !row.checks
       }
+      if (immediate?.row === row && !immediate.started)
+        finishNow(immediate,{status:'idle',reason:row.interrupted ? 'interrupted' : 'poll_missed'})
       turns.delete(session)
     }
   })
@@ -269,5 +336,5 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineer
       agent.steer(message(QA))
     } catch { if (row) row.recovery_failed = true }
   })
-  return { role, attachExisting, submitted, checking, cooldown, probeOnce, summary }
+  return { role, nextNow, takeNow, attachExisting, submitted, checking, cooldown, probeOnce, summary }
 }
