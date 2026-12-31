@@ -22,10 +22,10 @@
 在 DSH 宿主运行，`workspace-test` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.6.9
+dsh plugin --profile workspace-test add github:cyh1995/dsh-workspace-governance#v0.7.0
 ```
 
-`v0.6.9` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
+`v0.7.0` 支持 DSH 0.2 系列和从 `0.3.0-rc.1` 起的 0.3 系列。工作单队列默认关闭。它沿用原审批身份、工作单版本与写回设置，并为原生 `session_send_message` 校验收件会话和单次审批。
 
 也可以先检出仓库，再安装 `link:<仓库绝对路径>`。在所选 profile 的 `cordis.patch.yml` 中配置插件。示例路径换成 DSH 宿主上要治理的工作区绝对路径。
 
@@ -163,6 +163,8 @@ receiptOnlyRoutes: [audit]
 - 配置 `comfyTrialPython: python` 或 `python3` 后，可用 `workspace_comfy_trial` 管理实现了 `tools/workflow_trial.py` 接口的工作区。先用 `preview` 生成批准清单与哈希，再经宿主审批执行 `fetch` 或 `run`。`status` 查询已有试验，`collect` 核对同一次运行并保存回执。
 
 ## GitHub 工作单队列（按需开启）
+
+从 v0.7.0 起可选配[工程交付队列](docs/engineering.md)。专用工程会话从已复核的记录直接接手指定交付，验收人独立核对候选和现场。助理离线时仍可推进。默认关闭，仅按本机预先登记的授权执行。
 
 GitHub Issue 保存目标、停止条件和验收标准。主题、正文和仓库绑定成工作单版本。`workspace_issue_queue` 在配置的主机上按线路领取，共用 `workspace_task` 的本地记录与证据检查。
 

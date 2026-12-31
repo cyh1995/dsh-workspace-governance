@@ -27,7 +27,8 @@ export function reviewStage(r, worker, reviewer) {
   return pub ? 'check_publication' : 'awaiting_publish'
 }
 
-export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, policy, lastPoll, canContinue, supervisor, recoverNotices }) {
+export function inboxRuntime(ctx, { worker, reviewer, repository, wake, engineering, state, policy, lastPoll, canContinue, supervisor, recoverNotices }) {
+  const visible = id => engineering && id === reviewer ? [...VISIBLE,'workspace_engineering'] : VISIBLE
   const roles = new Map([[worker, 'worker'], [reviewer, 'qa']])
   const attached = new Map()
   const turns = new WeakMap()
@@ -47,7 +48,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, p
       if (tools?.restrict) {
         // Allow only the same four tools that can pass executionDenial. Older
         // roots may not yet know all four names during session construction.
-        try { release = tools.restrict({ allow: [...VISIBLE] }) }
+        try { release = tools.restrict({ allow: [...visible(id)] }) }
         catch { release = tools.restrict({ deny: [...COMPRESSION] }) }
       }
     } catch { /* Unsupported hosts keep the execution guard. */ }
@@ -111,7 +112,7 @@ export function inboxRuntime(ctx, { worker, reviewer, repository, wake, state, p
       if (tools.some(t => compressionTool(t.name))) return 'still_visible'
       if (tools.some(t => t.name === 'run_code' || t.name === 'code_run')) return 'program_surface'
       if (!tools.some(t => t.name === 'workspace_issue_queue')) return 'unconfirmed'
-      return tools.some(t => !VISIBLE.includes(t.name)) ? 'compression_hidden' : 'hidden'
+      return tools.some(t => !visible(id).includes(t.name)) ? 'compression_hidden' : 'hidden'
     } catch { return 'unconfirmed' }
   }
   function summary(details = false) {

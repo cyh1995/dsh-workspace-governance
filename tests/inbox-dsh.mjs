@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { engineeringQueue } from '../engineering.mjs'
 import { inboxRuntime } from '../inbox-runtime.mjs'
 
 const ctx = new Context()
@@ -61,5 +62,27 @@ assert.equal(runtime.summary().worker, 'hidden')
 release()
 await plugin.dispose()
 assert.deepEqual(names(reviewer), names(other))
+const engineer = agent('engineer')
+add('workspace_engineering')
+const delivery = ctx.plugin({
+  name:'engineering-sdk-test', inject:['tools','agents'],
+  apply(c) {
+    const inbox = inboxRuntime(c,{worker:'worker',reviewer:'qa',wake:false,engineering:true})
+    inbox.attachExisting()
+    const q = engineeringQueue(c,{repository:'test/example',worker:'worker',reviewer:'qa',supervisor:'lead',
+      daily:'daily',inbox:'work',reserved:[],python:'python',active(){throw Error('test')},
+      plan:{session:'engineer',issue:3,reviewIssue:4,version:'sha256:'+'0'.repeat(64),reviewVersion:'sha256:'+'1'.repeat(64),
+        runner:'a'.repeat(64),artifact:'b'.repeat(64),previous:'c'.repeat(64),commit:'d'.repeat(40),approvalRef:'fixture',
+        expiresAt:'2030-01-01T10:00:00Z',page:'index.html',port:8000,tests:3}})
+    q.start()
+  },
+})
+await new Promise(resolve=>setImmediate(resolve))
+assert.deepEqual(names(engineer),['workspace_engineering','workspace_session_identity'])
+assert.deepEqual(names(worker),allowed)
+assert.deepEqual(names(reviewer),[...allowed,'workspace_engineering'].sort())
+await delivery.dispose()
+assert.deepEqual(names(engineer),names(other))
+assert.deepEqual(names(reviewer),names(other))
 for (const a of agents.values()) await a.dispose()
 console.log('PASS DSH ToolStep capture, presentation, scoped override and hot unload')

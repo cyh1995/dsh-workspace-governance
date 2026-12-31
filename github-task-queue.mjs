@@ -1,3 +1,4 @@
+import { engineeringQueue } from './engineering.mjs'
 import { assessmentNotices } from './assessment-notices.mjs'
 import { compressionTool, inboxRuntime, reviewStage } from './inbox-runtime.mjs'
 import { currentUserInput } from './issue-consent.mjs'
@@ -84,7 +85,7 @@ function safeNote(value) {
   return value.replace(/@/gu, '＠').replace(/[<>`]/gu, ' ').replace(/[\u0000-\u0008\u000b-\u001f]/gu, ' ')
 }
 
-export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config, supervisorPreviewRoot = workspaceRoot) {
+export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config, supervisorPreviewRoot = workspaceRoot, routing) {
   const { repository: remote, tokenEnv = 'DSH_GITHUB_ISSUES_TOKEN', issueLabel = 'dsh:queue',
     approverIds, supervisorSession, reviewerSession = supervisorSession, autoScan = false, routes: configured, writeBack = false, workerOnlyTools = [],
     agentNames = {}, autoClaimWorkers = [], readOnlyPilot, acceptedReceiptPilot } = config ?? {}
@@ -633,6 +634,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
       await writeWorkspaceTask(ctx, target, { ...latest.record, github_publication: publication },
         { kind: 'replaceIfVersion', version }, exec)
       if (publication.assessed) {
+        engineering?.kick()
         // The receipt is committed. Neither a wake nor a notice can undo it.
         try {
           if (config.inboxWake && record.github.job?.batch) {
@@ -819,12 +821,43 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     } }
   }
   const worker = [...workers][0]
+  let engineering
+  if (config.engineering !== undefined) {
+    if (!jobs || !inbox || !config.inboxWorkspaceRoot || config.inboxWake !== true || !writeBack)
+      throw new Error('工程队列需要已启用的独立收件箱和受管作业。')
+    const p = Object.freeze({...config.engineering})
+    engineering = engineeringQueue(ctx,{plan:p,repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,
+      reserved:[routing?.supervisorSession,...Object.values(routing?.routes ?? {})],
+      daily:supervisorPreviewRoot,inbox:workspaceRoot,python:config.jobPython ?? 'python',client,active:assertCloseActive,
+      async source(files,signal) {
+        const r = (await existing(files,p.reviewIssue,signal))?.record
+        const pub = r?.github_publication
+        if (r?.stage === 'accepted' && r.github?.repository === repository && r.github.issue_number === p.reviewIssue &&
+            r.github.read_only_inbox && !r.github.intake_retired && r.github.job?.assessment &&
+            r.github.plan_revision === p.reviewVersion && r.assignment?.owner_session === worker &&
+            r.github_review?.by === reviewerSession && r.github_review.accepted &&
+            r.github_review.reviewed_revision === r.revision - 1 && r.updated_by === reviewerSession &&
+            pub?.assessed && !pub.pending && Number.isSafeInteger(pub.comment_id) && (p.comment === undefined || pub.comment_id === p.comment) && pub.revision === r.revision) return r
+      },
+      async verify(files,r,signal) {
+        await checkClosingReceipt(files,r,signal,'open')
+      },
+      async verifyTarget(signal) {
+        const [target,comments] = await Promise.all([client.issue(p.issue,signal),client.comments(p.issue,signal)])
+        const approval = latestApproval(comments,approvers,{revision:p.version})
+        if (target.number !== p.issue || target.state !== 'open' || target.locked || target.pull_request ||
+            !approvers.has(target.user?.id) || !['awaiting_approval','ready'].includes(approval.state) ||
+            'sha256:' + sha(JSON.stringify([repository,p.issue,target.title,target.body])) !== p.version)
+          throw new Error('target_changed_or_paused')
+      },
+    })
+  }
   const notices = jobs && config.inboxWake === true ? assessmentNotices(ctx, {
     repository,worker,reviewer:reviewerSession,supervisor:supervisorSession,root:workspaceRoot,
     daily:supervisorPreviewRoot, active() { assertCloseActive(); return true },
   }) : undefined
   const runtime = inbox && config.inboxWorkspaceRoot ? inboxRuntime(ctx, {
-    worker, repository, reviewer: reviewerSession, wake: config.inboxWake === true,
+    worker, repository, reviewer: reviewerSession, engineering: !!engineering, wake: config.inboxWake === true,
     policy: readPolicy, lastPoll: () => recentPolls.get(worker),
     supervisor:supervisorSession, recoverNotices:notices?.recover,
     async canContinue(agent,signal,key) {
@@ -1057,6 +1090,8 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     return true
   }
   function executionDenial(exec) {
+    if (engineering && exec.agent?.session?.id === engineering.id) return engineering.deny(exec)
+    if (engineering && exec.name === 'workspace_engineering' && exec.agent?.session?.id === reviewerSession) return
     if (localDrill) {
       if (drillTimer(exec) && timerAllowed(exec)) return
       const allowed = ['read', 'workspace_issue_queue', 'workspace_session_identity'].includes(exec.name) ||
@@ -1119,7 +1154,7 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
         if (item?.action === 'follow_up' && !args.issue && !['pending','unknown'].includes(item.notification) && Date.parse(record.updated_at) < (args.since ?? Date.now()-86400000)) continue
         if (item && (!args.issue || args.issue === item.issue)) items.push(item)
       }
-      return handoffs.length ? {items, handoffs} : {items}
+      return {items,...(handoffs.length ? {handoffs} : {}),...(engineering ? {engineering:await engineering.summary(exec)} : {})}
     }
     const {issue:number,revision,action} = args
     if (!Number.isSafeInteger(number) || number < 1) throw new Error('需要确切工单。')
@@ -1203,10 +1238,10 @@ export function githubTaskQueue(ctx, workspaceRoot, currentRulesVersion, config,
     const files = await workspaceFiles(ctx,workspaceRoot,exec,supervisorPreviewRoot)
     const summary = await decision(files,{action:'decisions',since},exec)
     if (runtime || summary.handoffs || Object.keys(activity).length) summary.queue = {
-      ...activity, ...(runtime ? { inbox_runtime: runtime.summary() } : {}),
+      ...activity, ...(engineering ? {engineering:summary.engineering} : {}), ...(runtime ? { inbox_runtime: runtime.summary() } : {}),
       ...(summary.handoffs ? { handoffs:summary.handoffs } : {}),
     }
     return summary
   }
-  return { tool, runtime, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
+  return { tool, runtime, engineering, issueSummary: reviewedPublication && issueSummary, validateExecution, validateUpdate, executionDenial, drillTimer, consumeTimer }
 }

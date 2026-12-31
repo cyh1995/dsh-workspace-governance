@@ -7,7 +7,7 @@ const TOOL = 'workspace_image_permit'
 const POLICY = 'configs/image_long_task.json'
 
 
-export function sessionIdentity(ctx, root, routing, route, diagnostics) {
+export function sessionIdentity(ctx, root, routing, route, diagnostics, engineer) {
   return jsonTool({
     name:'workspace_session_identity', description:'只读查询本会话真实 ID 和图片路由匹配，未配置时也可用。',
     properties:{details:{type:'boolean',description:'返回插件实例的提示段和工作区规则版本证据'}}, required:[],
@@ -24,7 +24,7 @@ export function sessionIdentity(ctx, root, routing, route, diagnostics) {
       }
       const matches = Object.entries(routing?.routes ?? {}).filter(([, target]) => target === id).map(([key]) => key)
       // Diagnostics describe configuration, never confer permissions.
-      const role = id === supervisor ? 'supervisor' : id === worker ? route : matches.length === 1 ? matches[0] : null
+      const role = id === engineer ? 'engineering' : id === supervisor ? 'supervisor' : id === worker ? route : matches.length === 1 ? matches[0] : null
       let report
       if (args?.details && diagnostics) {
         report = { ...diagnostics(), matched_routes: matches }
